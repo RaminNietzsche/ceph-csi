@@ -82,9 +82,6 @@ const (
 	// clusterNameKey cluster Key, set on RBD image.
 	clusterNameKey = "csi.ceph.com/cluster/name"
 
-	// mounterKey is the key used to store the mounter type.
-	mounterKey = "csi.ceph.com/mounter"
-
 	// clientAddressKey is the key used to store the client address.
 	// starts with `.` to avoid copying it to the mirrored image.
 	clientAddressKey = ".rbd.csi.ceph.com/clientaddress"
@@ -92,10 +89,6 @@ const (
 	// userIdMappingKey is the key used to store the userID mapping.
 	// starts with `.` to avoid copying it to the mirrored image.
 	userIdMappingKey = ".rbd.csi.ceph.com/userid"
-
-	// serviceAccountKey is the key used to restrict volume access to a specific
-	// Kubernetes service account. starts with `.` to avoid copying it to the mirrored image.
-	serviceAccountKey = ".rbd.csi.ceph.com/serviceaccount"
 
 	// Suffix added to the temp cloned image name.
 	// This will always be (rbd image name + "-temp").
@@ -163,11 +156,10 @@ type rbdImage struct {
 	// an opened IOContext, call .openIoctx() before using
 	ioctx *rados.IOContext
 
+	// Set metadata on volume
+	EnableMetadata bool
 	// ParentInTrash indicates the parent image is in trash.
 	ParentInTrash bool
-	// ParentImageID is the image ID of the parent image, populated by
-	// getImageInfo(). Valid even when the parent is in trash.
-	ParentImageID string
 
 	// RBD QoS configuration
 	QosParameters map[string]string
@@ -423,9 +415,6 @@ func (ri *rbdImage) Connect(cr *util.Credentials) error {
 // Destroy cleans up the rbdVolume and closes the connection to the Ceph
 // cluster in case one was setup.
 func (ri *rbdImage) Destroy(ctx context.Context) {
-	if ri == nil {
-		return
-	}
 	if ri.ioctx != nil {
 		ri.ioctx.Destroy()
 		ri.ioctx = nil
@@ -442,24 +431,6 @@ func (ri *rbdImage) Destroy(ctx context.Context) {
 		ri.fileEncryption.Destroy()
 		ri.fileEncryption = nil
 	}
-}
-
-// Destroy cleans up the rbdVolume resources. It is safe to call on a nil
-// rbdVolume.
-func (rv *rbdVolume) Destroy(ctx context.Context) {
-	if rv == nil {
-		return
-	}
-	rv.rbdImage.Destroy(ctx)
-}
-
-// Destroy cleans up the rbdSnapshot resources. It is safe to call on a nil
-// rbdSnapshot.
-func (rs *rbdSnapshot) Destroy(ctx context.Context) {
-	if rs == nil {
-		return
-	}
-	rs.rbdImage.Destroy(ctx)
 }
 
 // String returns the image-spec (pool/{namespace/}image) format of the image.
@@ -550,7 +521,7 @@ func (ri *rbdImage) getImageID() error {
 	if ri.ImageID != "" {
 		return nil
 	}
-	image, err := ri.openReadOnly()
+	image, err := ri.open()
 	if err != nil {
 		return err
 	}
@@ -561,47 +532,6 @@ func (ri *rbdImage) getImageID() error {
 		return err
 	}
 	ri.ImageID = id
-
-	return nil
-}
-
-// getDataPoolID returns the pool ID where the image data is stored.
-// For an image with an erasure-coded data pool, this returns the EC poolID.
-// For an image without a separate data pool, this returns the regular poolID.
-func (ri *rbdImage) getDataPoolID() (int64, error) {
-	image, err := ri.openReadOnly()
-	if err != nil {
-		return util.InvalidPoolID, err
-	}
-	defer image.Close() //nolint:errcheck // not a critical failure
-
-	return image.GetDataPoolID()
-}
-
-// populateDataPool retrieves and sets the data pool name for the volume.
-// This ensures the DataPool field is populated so that clone and snapshot
-// preserve the data pool configuration.
-func (rv *rbdVolume) populateDataPool(ctx context.Context, cr *util.Credentials, poolId int64) error {
-	dataPoolID, err := rv.getDataPoolID()
-	if err != nil {
-		log.ErrorLog(ctx, "failed to get data pool ID for volume %s: %v", rv, err)
-
-		return err
-	}
-	if poolId == dataPoolID {
-		return nil
-	}
-
-	dataPoolName, err := util.GetPoolName(rv.Monitors, cr, dataPoolID)
-	if err != nil {
-		log.ErrorLog(ctx, "failed to get data pool name for volume %s (pool ID %d): %v",
-			rv, dataPoolID, err)
-
-		return err
-	}
-
-	rv.DataPool = dataPoolName
-	log.DebugLog(ctx, "set data pool %q for volume %s", dataPoolName, rv)
 
 	return nil
 }
@@ -628,48 +558,6 @@ func (ri *rbdImage) open() (*librbd.Image, error) {
 	return image, nil
 }
 
-// openReadOnly opens the rbdImage in read-only mode. This should be used when
-// the caller only needs to read from the image (e.g. DiffIterate for usage
-// statistics), as it avoids any interaction with the exclusive lock on the image.
-func (ri *rbdImage) openReadOnly() (*librbd.Image, error) {
-	err := ri.openIoctx()
-	if err != nil {
-		return nil, err
-	}
-
-	image, err := librbd.OpenImageReadOnly(ri.ioctx, ri.RbdImageName, librbd.NoSnapshot)
-	if err != nil {
-		if errors.Is(err, librbd.ErrNotFound) {
-			err = fmt.Errorf("Failed as %w (internal %w)", rbderrors.ErrImageNotFound, err)
-		}
-
-		return nil, err
-	}
-
-	return image, nil
-}
-
-// openReadOnlyByID opens the rbdImage by image ID in read-only mode. This is
-// useful when the image name no longer identifies the image, for example after
-// a parent image has moved to trash.
-func (ri *rbdImage) openReadOnlyByID() (*librbd.Image, error) {
-	err := ri.openIoctx()
-	if err != nil {
-		return nil, err
-	}
-
-	image, err := librbd.OpenImageByIdReadOnly(ri.ioctx, ri.ImageID, librbd.NoSnapshot)
-	if err != nil {
-		if errors.Is(err, librbd.ErrNotFound) {
-			err = fmt.Errorf("Failed as %w (internal %w)", rbderrors.ErrImageNotFound, err)
-		}
-
-		return nil, err
-	}
-
-	return image, nil
-}
-
 // isInUse checks if there is a watcher on the image. It returns true if there
 // is a watcher on the image, otherwise returns false.
 // In case of mirroring, the image should be primary to check watchers if the
@@ -677,7 +565,7 @@ func (ri *rbdImage) openReadOnlyByID() (*librbd.Image, error) {
 // isInUse is called with exponential backoff to check the image is used by
 // anyone else the returned bool value is discarded if its a RWX access.
 func (ri *rbdImage) isInUse() (bool, error) {
-	image, err := ri.openReadOnly()
+	image, err := ri.open()
 	if err != nil {
 		if errors.Is(err, rbderrors.ErrImageNotFound) || errors.Is(err, util.ErrPoolNotFound) {
 			return false, err
@@ -703,8 +591,8 @@ func (ri *rbdImage) isInUse() (bool, error) {
 		return false, fmt.Errorf("cannot map image %s it is not primary", ri)
 	}
 
-	// openReadOnly does not register a watcher on the image
-	defaultWatchers := 0
+	// because we opened the image, there is at least one watcher
+	defaultWatchers := 1
 	if mirrorInfo.Primary {
 		count, err := util.GetRBDMirrorDaemonCount(util.CsiConfigFile, ri.ClusterID)
 		if err != nil {
@@ -760,6 +648,31 @@ func isCephMgrSupported(ctx context.Context, clusterID string, err error) (bool,
 	}
 
 	return true, nil
+}
+
+// ensureImageCleanup finds image in trash and if found removes it
+// from trash.
+func (ri *rbdImage) ensureImageCleanup(ctx context.Context) error {
+	err := ri.openIoctx()
+	if err != nil {
+		return err
+	}
+
+	trashInfoList, err := librbd.GetTrashList(ri.ioctx)
+	if err != nil {
+		log.ErrorLog(ctx, "failed to list images in trash: %v", err)
+
+		return err
+	}
+	for _, val := range trashInfoList {
+		if val.Name == ri.RbdImageName {
+			ri.ImageID = val.Id
+
+			return ri.trashRemoveImage(ctx)
+		}
+	}
+
+	return nil
 }
 
 // Delete deletes a ceph image with provision and volume options.
@@ -820,11 +733,6 @@ func (ri *rbdImage) trashRemoveImage(ctx context.Context) error {
 	}
 
 	_, err = ta.AddTrashRemove(admin.NewImageSpec(ri.Pool, ri.RadosNamespace, ri.ImageID))
-	if err != nil && errors.Is(err, rados.ErrNotFound) {
-		log.DebugLog(ctx, "image %s (ID %s) not found in trash, already removed", ri, ri.ImageID)
-
-		return nil
-	}
 
 	rbdCephMgrSupported, knownErr := isCephMgrSupported(ctx, ri.ClusterID, err)
 	if rbdCephMgrSupported && err != nil {
@@ -836,12 +744,6 @@ func (ri *rbdImage) trashRemoveImage(ctx context.Context) error {
 	if !rbdCephMgrSupported && knownErr != nil {
 		trashRemoveError := librbd.TrashRemove(ri.ioctx, ri.ImageID, true)
 		if trashRemoveError != nil {
-			if errors.Is(trashRemoveError, librbd.ErrNotFound) {
-				log.DebugLog(ctx, "image %s not found in trash, already removed", ri)
-
-				return nil
-			}
-
 			log.ErrorLog(ctx, "failed to delete rbd image: %s, %v", ri, trashRemoveError)
 
 			return fmt.Errorf(
@@ -857,36 +759,9 @@ func (ri *rbdImage) trashRemoveImage(ctx context.Context) error {
 	return nil
 }
 
-// removeImageFromTrash removes an image from trash by its known image ID.
-func (ri *rbdImage) removeImageFromTrash(ctx context.Context) error {
-	if ri.ImageID == "" {
-		return fmt.Errorf("image ID is empty, cannot remove %s from trash", ri)
-	}
-
-	if err := ri.openIoctx(); err != nil {
-		return err
-	}
-
-	return ri.trashRemoveImage(ctx)
-}
-
-// Delete deletes the rbd volume. If the volume is a clone (its parent name
-// ends with the temp image suffix), the temporary clone image is cleaned up
-// first so that the parent image info is still accessible for trash lookup.
-func (rv *rbdVolume) Delete(ctx context.Context) error {
-	if rv.isClone() {
-		if err := rv.deleteTempImage(ctx); err != nil {
-			return fmt.Errorf("failed to delete temporary rbd image: %w", err)
-		}
-	}
-
-	return rv.rbdImage.Delete(ctx)
-}
-
-// deleteTempImage deletes the temporary image created for volume datasource.
-func (rv *rbdVolume) deleteTempImage(ctx context.Context) error {
+// DeleteTempImage deletes the temporary image created for volume datasource.
+func (rv *rbdVolume) DeleteTempImage(ctx context.Context) error {
 	tempClone := rv.generateTempClone()
-	defer tempClone.Destroy(ctx)
 	snap := &rbdSnapshot{}
 	defer snap.Destroy(ctx)
 
@@ -904,20 +779,11 @@ func (rv *rbdVolume) deleteTempImage(ctx context.Context) error {
 	err = tempClone.Delete(ctx)
 	if err != nil {
 		if errors.Is(err, rbderrors.ErrImageNotFound) {
-			if rv.ParentInTrash &&
-				rv.ParentName == tempClone.RbdImageName &&
-				rv.ParentImageID != "" {
-				tempClone.ImageID = rv.ParentImageID
-
-				return tempClone.removeImageFromTrash(ctx)
-			}
-
-			log.DebugLog(ctx, "temp clone %s not found and not in trash, already removed", tempClone)
-
-			return nil
+			return tempClone.ensureImageCleanup(ctx)
+		} else {
+			// return error if it is not ErrImageNotFound
+			return err
 		}
-
-		return err
 	}
 
 	return nil
@@ -932,44 +798,25 @@ func (ri *rbdImage) getCloneDepth(ctx context.Context) (uint, error) {
 	vol.RbdImageName = ri.RbdImageName
 	vol.RadosNamespace = ri.RadosNamespace
 	vol.conn = ri.conn.Copy()
-	defer vol.Destroy(ctx)
 
 	for {
 		if vol.RbdImageName == "" {
 			return depth, nil
 		}
-		var err error
-		// The first image may not have ImageID populated, so open it by name.
-		// ParentImageID is filled from image metadata and used for later
-		// iterations to traverse parents that may already be in trash.
-		if vol.ImageID != "" {
-			err = func() error {
-				image, err := vol.openReadOnlyByID()
-				if err != nil {
-					return err
-				}
-				defer func() {
-					if cErr := image.Close(); cErr != nil {
-						log.WarningLog(ctx, "resource leak, failed to close image: %v", cErr)
-					}
-				}()
-
-				return vol.setImageInfo(image)
-			}()
-		} else {
-			err = vol.getImageInfo()
+		err := vol.openIoctx()
+		if err != nil {
+			return depth, err
 		}
 
+		err = vol.getImageInfo()
 		// FIXME: create and destroy the vol inside the loop.
 		// see https://github.com/ceph/ceph-csi/pull/1838#discussion_r598530807
-		if vol.ioctx != nil {
-			vol.ioctx.Destroy()
-			vol.ioctx = nil
-		}
+		vol.ioctx.Destroy()
+		vol.ioctx = nil
 		if err != nil {
-			// Parent images in trash are opened by image ID when the ID is
-			// available. If the parent can no longer be opened by name or ID,
-			// return the depth found so far.
+			// if the parent image is moved to trash the name will be present
+			// in rbd image info but the image will be in trash, in that case
+			// return the found depth
 			if errors.Is(err, rbderrors.ErrImageNotFound) {
 				return depth, nil
 			}
@@ -981,7 +828,6 @@ func (ri *rbdImage) getCloneDepth(ctx context.Context) (uint, error) {
 			depth++
 		}
 		vol.RbdImageName = vol.ParentName
-		vol.ImageID = vol.ParentImageID
 		vol.Pool = vol.ParentPool
 	}
 }
@@ -1078,11 +924,11 @@ func (ri *rbdImage) flattenRbdImage(
 			err)
 		if forceFlatten || depth >= hardlimit {
 			flattenImageErr := ri.flatten()
-			if flattenImageErr != nil {
-				log.ErrorLog(ctx, "rbd failed to flatten image %s %s: %v", ri.Pool, ri.RbdImageName, flattenImageErr)
+			if err != nil {
+				log.ErrorLog(ctx, "rbd failed to flatten image %s %s: %v", ri.Pool, ri.RbdImageName, err)
 
 				return fmt.Errorf(
-					"failed to add task to flatten image: %w, failed to flatten image: %w",
+					"failed to add task to remove image: %w, failed to flatten image: %w",
 					knownErr,
 					flattenImageErr,
 				)
@@ -1091,6 +937,21 @@ func (ri *rbdImage) flattenRbdImage(
 	}
 
 	return nil
+}
+
+func (ri *rbdImage) getParentName() (string, error) {
+	rbdImage, err := ri.open()
+	if err != nil {
+		return "", err
+	}
+	defer rbdImage.Close() //nolint:errcheck // not a critical failure
+
+	parentInfo, err := rbdImage.GetParent()
+	if err != nil {
+		return "", err
+	}
+
+	return parentInfo.Image.ImageName, nil
 }
 
 func (ri *rbdImage) flatten() error {
@@ -1103,16 +964,13 @@ func (ri *rbdImage) flatten() error {
 	err = rbdImage.Flatten()
 	if err != nil {
 		// rbd image flatten will fail if the rbd image does not have a parent
-		_, pErr := rbdImage.GetParent()
-		if errors.Is(pErr, librbd.ErrNotFound) {
+		parent, pErr := ri.getParentName()
+		if pErr != nil {
+			return fmt.Errorf("Failed as %w (internal %w)", err, pErr)
+		}
+		if parent == "" {
 			return nil
 		}
-
-		if pErr != nil {
-			return fmt.Errorf("failed to flatten: (%w) and get parent: (%w)", err, pErr)
-		}
-
-		return fmt.Errorf("failed to flatten image: %w", err)
 	}
 
 	return nil
@@ -1120,74 +978,6 @@ func (ri *rbdImage) flatten() error {
 
 func (ri *rbdImage) hasFeature(feature uint64) bool {
 	return (uint64(ri.ImageFeatureSet) & feature) == feature
-}
-
-// allImageInChainHasFeature returns true only if every image in the clone chain
-// (starting from ri and walking up through parents) has the given feature
-// enabled. This is useful for operations like DiffIterate that traverse the
-// full parent chain and require a feature (fast-diff, exclusive-lock, object-map) on all ancestors.
-func (ri *rbdImage) allImageInChainHasFeature(ctx context.Context, feature uint64) (bool, error) {
-	rbdImg := rbdImage{}
-
-	rbdImg.Pool = ri.Pool
-	rbdImg.RadosNamespace = ri.RadosNamespace
-	rbdImg.Monitors = ri.Monitors
-	rbdImg.RbdImageName = ri.RbdImageName
-	rbdImg.conn = ri.conn.Copy()
-	defer rbdImg.Destroy(ctx)
-
-	for {
-		if rbdImg.RbdImageName == "" {
-			return true, nil
-		}
-
-		hasFeature := false
-		err := func() error {
-			if err := rbdImg.openIoctx(); err != nil {
-				return err
-			}
-			defer func() {
-				rbdImg.ioctx.Destroy()
-				rbdImg.ioctx = nil
-			}()
-
-			var img *librbd.Image
-			var err error
-			if rbdImg.ImageID != "" {
-				img, err = rbdImg.openReadOnlyByID()
-			} else {
-				img, err = rbdImg.openReadOnly()
-			}
-			if err != nil {
-				return err
-			}
-			defer img.Close() //nolint:errcheck // not a critical failure
-
-			err = rbdImg.setImageInfo(img)
-			if err != nil && !errors.Is(err, librbd.ErrNotFound) {
-				return err
-			}
-
-			hasFeature = rbdImg.hasFeature(feature)
-
-			return nil
-		}()
-		if err != nil {
-			log.ErrorLog(ctx, "failed to check feature on image %s: %s", rbdImg.String(), err)
-
-			return false, err
-		}
-
-		if !hasFeature {
-			log.DebugLog(ctx, "image %s in chain lacks feature %d", rbdImg.String(), feature)
-
-			return false, nil
-		}
-
-		rbdImg.ImageID = rbdImg.ParentImageID
-		rbdImg.RbdImageName = rbdImg.ParentName
-		rbdImg.Pool = rbdImg.ParentPool
-	}
 }
 
 func (ri *rbdImage) checkImageChainHasFeature(ctx context.Context, feature uint64) (bool, error) {
@@ -1198,7 +988,6 @@ func (ri *rbdImage) checkImageChainHasFeature(ctx context.Context, feature uint6
 	rbdImg.Monitors = ri.Monitors
 	rbdImg.RbdImageName = ri.RbdImageName
 	rbdImg.conn = ri.conn.Copy()
-	defer rbdImg.Destroy(ctx)
 
 	for {
 		if rbdImg.RbdImageName == "" {
@@ -1453,16 +1242,8 @@ func generateVolumeFromVolumeID(
 		}
 	}
 	err = rbdVol.getImageInfo()
-	if err != nil {
-		return rbdVol, err
-	}
 
-	err = rbdVol.populateDataPool(ctx, cr, vi.LocationID)
-	if err != nil {
-		return rbdVol, err
-	}
-
-	return rbdVol, nil
+	return rbdVol, err
 }
 
 // ShouldRetryVolumeGeneration determines whether the process of finding or generating
@@ -1526,11 +1307,8 @@ func GenVolFromVolID(
 	if mapping != nil {
 		rbdVol, vErr := generateVolumeFromMapping(ctx, mapping, volumeID, vi, cr, secrets)
 		if !ShouldRetryVolumeGeneration(vErr) {
-			vol.Destroy(ctx)
-
 			return rbdVol, vErr
 		}
-		rbdVol.Destroy(ctx)
 	}
 
 	return vol, err
@@ -1576,13 +1354,10 @@ func generateVolumeFromMapping(
 						poolID)
 					pID, err := strconv.ParseInt(mappedPoolID, 10, 64)
 					if err != nil {
-						vol.Destroy(ctx)
-
-						return &rbdVolume{}, err
+						return vol, err
 					}
 					// Add mapping poolID to Identifier
 					nvi.LocationID = pID
-					vol.Destroy(ctx)
 					vol, err = generateVolumeFromVolumeID(ctx, volumeID, nvi, cr, secrets)
 					if !ShouldRetryVolumeGeneration(err) {
 						return vol, err
@@ -1592,15 +1367,14 @@ func generateVolumeFromMapping(
 		}
 	}
 
-	vol.Destroy(ctx)
-
-	return &rbdVolume{}, util.ErrPoolNotFound
+	return vol, util.ErrPoolNotFound
 }
 
 func genVolFromVolumeOptions(
 	ctx context.Context,
 	volOptions map[string]string,
 	disableInUseChecks, checkClusterIDMapping bool,
+	topologyReq *csi.TopologyRequirement,
 ) (*rbdVolume, error) {
 	var (
 		ok         bool
@@ -1624,7 +1398,11 @@ func genVolFromVolumeOptions(
 
 	clusterID, err := util.GetClusterID(volOptions)
 	if err != nil {
-		return nil, err
+		// Fallback: try topology-based cluster selection
+		clusterID, err = util.GetClusterIDByTopology(volOptions, util.CsiConfigFile, topologyReq)
+		if err != nil {
+			return nil, err
+		}
 	}
 	rbdVol.Monitors, rbdVol.ClusterID, err = util.GetMonsAndClusterID(ctx, clusterID, checkClusterIDMapping)
 	if err != nil {
@@ -1750,12 +1528,6 @@ func genSnapFromOptions(ctx context.Context, rbdVol *rbdVolume, snapOptions map[
 // hasSnapshotFeature checks if Layering is enabled for this image.
 func (ri *rbdImage) hasSnapshotFeature() bool {
 	return (uint64(ri.ImageFeatureSet) & librbd.FeatureLayering) == librbd.FeatureLayering
-}
-
-// isClone returns true when the volume's parent image is the temporary clone
-// image that was created as datasource for this volume.
-func (rv *rbdVolume) isClone() bool {
-	return rv.ParentName == rv.generateTempCloneName()
 }
 
 func (ri *rbdImage) createSnapshot(ctx context.Context, pOpts *rbdSnapshot) error {
@@ -1943,21 +1715,11 @@ func (ri *rbdImage) GetCreationTime(ctx context.Context) (*time.Time, error) {
 // getImageInfo queries rbd about the given image and returns its metadata, and returns
 // ErrImageNotFound if provided image is not found.
 func (ri *rbdImage) getImageInfo() error {
-	image, err := ri.openReadOnly()
+	image, err := ri.open()
 	if err != nil {
 		return err
 	}
 	defer image.Close() //nolint:errcheck // not a critical failure
-
-	return ri.setImageInfo(image)
-}
-
-// setImageInfo updates rbdImage metadata from an already opened RBD image.
-// The caller must pass a non-nil image and remains responsible for closing it.
-func (ri *rbdImage) setImageInfo(image *librbd.Image) error {
-	if image == nil {
-		return errors.New("failed to set image info: image is nil")
-	}
 
 	imageInfo, err := image.Stat()
 	if err != nil {
@@ -1979,9 +1741,6 @@ func (ri *rbdImage) setImageInfo(image *librbd.Image) error {
 		// the parent is an error or not.
 		if errors.Is(err, librbd.ErrNotFound) {
 			ri.ParentName = ""
-			ri.ParentPool = ""
-			ri.ParentInTrash = false
-			ri.ParentImageID = ""
 		} else {
 			return err
 		}
@@ -1989,7 +1748,6 @@ func (ri *rbdImage) setImageInfo(image *librbd.Image) error {
 		ri.ParentName = parentInfo.Image.ImageName
 		ri.ParentPool = parentInfo.Image.PoolName
 		ri.ParentInTrash = parentInfo.Image.Trash
-		ri.ParentImageID = parentInfo.Image.ImageID
 	}
 	// Get image creation time
 	tm, err := image.GetCreateTimestamp()
@@ -2025,9 +1783,6 @@ func (ri *rbdImage) getParent() (*rbdImage, error) {
 
 	err = parentImage.getImageInfo()
 	if err != nil {
-		parentImage.conn.Destroy()
-		parentImage.conn = nil
-
 		return nil, err
 	}
 
@@ -2056,7 +1811,7 @@ ErrImageNotFound if provided image is not found, and ErrSnapNotFound if
 provided snap is not found in the images snapshot list.
 */
 func (ri *rbdImage) checkSnapExists(rbdSnap *rbdSnapshot) error {
-	image, err := ri.openReadOnly()
+	image, err := ri.open()
 	if err != nil {
 		return err
 	}
@@ -2203,63 +1958,6 @@ func cleanupRBDImageMetadataStash(metaDataPath string) error {
 	return nil
 }
 
-// The "/csi" directory inside the container is backed by the
-// host-path volume "socket-dir" (ref rbd-plugin DaemonSet yaml file)
-// which maps to "/var/lib/kubelet/plugins/rbd.csi.ceph.com" on the node.
-var volumeInfoDir = "/csi/volume-info"
-
-// Holds per-volume metadata that needs to persist across
-// node-plugin restarts, indexed by volumeID.
-type volumeInfo struct {
-	IsBlockMode bool `json:"isBlockMode"`
-}
-
-// This function is different from "stashRBDImageMetadata" which stores info at stagingPath.
-// Not all RPCs have access to the stagingPath. For example,
-// NodeGetVolumeStats uses this to determine the volume mode using volumeID as the index.
-func stashVolumeInfo(volumeID string, info *volumeInfo) error {
-	if err := os.MkdirAll(volumeInfoDir, 0o750); err != nil {
-		return fmt.Errorf("failed to create volume-info directory: %w", err)
-	}
-
-	encodedBytes, err := json.Marshal(info)
-	if err != nil {
-		return fmt.Errorf("failed to marshal volume info for %s: %w", volumeID, err)
-	}
-
-	fPath := filepath.Join(volumeInfoDir, volumeID+".json")
-	if err = os.WriteFile(fPath, encodedBytes, 0o600); err != nil {
-		return fmt.Errorf("failed to stash volume info for %s: %w", volumeID, err)
-	}
-
-	return nil
-}
-
-func lookupVolumeInfo(volumeID string) (*volumeInfo, error) {
-	fPath := filepath.Join(volumeInfoDir, volumeID+".json")
-
-	encodedBytes, err := os.ReadFile(fPath) // #nosec - intended reading from fPath
-	if err != nil {
-		return nil, err
-	}
-
-	var info volumeInfo
-	if err = json.Unmarshal(encodedBytes, &info); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal volume info for %s: %w", volumeID, err)
-	}
-
-	return &info, nil
-}
-
-func removeVolumeInfo(volumeID string) error {
-	fPath := filepath.Join(volumeInfoDir, volumeID+".json")
-	if err := os.Remove(fPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove volume info for %s: %w", volumeID, err)
-	}
-
-	return nil
-}
-
 // expand checks if the requestedVolume size and the existing image size both
 // are same. If they are same, it returns nil else it resizes the image.
 func (rv *rbdVolume) expand() error {
@@ -2290,7 +1988,7 @@ func (ri *rbdImage) resize(newSize int64) error {
 }
 
 func (ri *rbdImage) GetMetadata(key string) (string, error) {
-	image, err := ri.openReadOnly()
+	image, err := ri.open()
 	if err != nil {
 		return "", err
 	}
@@ -2300,13 +1998,6 @@ func (ri *rbdImage) GetMetadata(key string) (string, error) {
 }
 
 func (ri *rbdImage) SetMetadata(key, value string) error {
-	existingVal, err := ri.GetMetadata(key)
-	if err != nil && !errors.Is(err, librbd.ErrNotFound) {
-		return err
-	}
-	if err == nil && existingVal == value {
-		return nil
-	}
 	image, err := ri.open()
 	if err != nil {
 		return err
@@ -2318,17 +2009,6 @@ func (ri *rbdImage) SetMetadata(key, value string) error {
 
 // RemoveMetadata deletes the key and data from the metadata of the image.
 func (ri *rbdImage) RemoveMetadata(key string) error {
-	_, err := ri.GetMetadata(key)
-	// openReadOnly wraps both ErrImageNotFound and ErrNotFound.
-	switch {
-	case errors.Is(err, rbderrors.ErrImageNotFound):
-		return err
-	case errors.Is(err, librbd.ErrNotFound):
-		return nil
-	case err != nil:
-		return err
-	}
-
 	image, err := ri.open()
 	if err != nil {
 		return err
@@ -2429,7 +2109,7 @@ type snapAndChildrenInfo struct {
 // listSnapAndChildren returns list of snapshot names, volume snapshot images and
 // child temp clone images. Only child images which are not in trash are returned.
 func (ri *rbdImage) listSnapAndChildren() (*snapAndChildrenInfo, error) {
-	image, err := ri.openReadOnly()
+	image, err := ri.open()
 	if err != nil {
 		return nil, err
 	}
@@ -2563,32 +2243,22 @@ func genVolFromVolIDWithMigration(
 
 // setAllMetadata set all the metadata from arg parameters on RBD image.
 func (rv *rbdVolume) setAllMetadata(parameters map[string]string) error {
-	image, err := rv.open()
-	if err != nil {
-		return err
+	if !rv.EnableMetadata {
+		return nil
 	}
-	defer image.Close() //nolint:errcheck // not a critical failure
 
 	for k, v := range parameters {
-		err := image.SetMetadata(k, v)
+		err := rv.SetMetadata(k, v)
 		if err != nil {
 			return fmt.Errorf("failed to set metadata key %q, value %q on image: %w", k, v, err)
 		}
 	}
 
 	if rv.ClusterName != "" {
-		err := image.SetMetadata(clusterNameKey, rv.ClusterName)
+		err := rv.SetMetadata(clusterNameKey, rv.ClusterName)
 		if err != nil {
 			return fmt.Errorf("failed to set metadata key %q, value %q on image: %w",
 				clusterNameKey, rv.ClusterName, err)
-		}
-	}
-
-	if rv.Mounter != "" {
-		err := image.SetMetadata(mounterKey, rv.Mounter)
-		if err != nil {
-			return fmt.Errorf("failed to set metadata key %q, value %q on image: %w",
-				mounterKey, rv.Mounter, err)
 		}
 	}
 
@@ -2597,27 +2267,16 @@ func (rv *rbdVolume) setAllMetadata(parameters map[string]string) error {
 
 // unsetAllMetadata unset all the metadata from arg keys on RBD image.
 func (rv *rbdVolume) unsetAllMetadata(keys []string) error {
-	image, err := rv.open()
-	if err != nil {
-		return err
-	}
-	defer image.Close() //nolint:errcheck // not a critical failure
-
 	for _, key := range keys {
-		err := image.RemoveMetadata(key)
+		err := rv.RemoveMetadata(key)
 		if err != nil && !errors.Is(err, librbd.ErrNotExist) {
 			return fmt.Errorf("failed to unset metadata key %q on %q: %w", key, rv, err)
 		}
 	}
 
-	err = image.RemoveMetadata(clusterNameKey)
+	err := rv.RemoveMetadata(clusterNameKey)
 	if err != nil && !errors.Is(err, librbd.ErrNotExist) {
 		return fmt.Errorf("failed to unset metadata key %q on %q: %w", clusterNameKey, rv, err)
-	}
-
-	err = image.RemoveMetadata(mounterKey)
-	if err != nil && !errors.Is(err, librbd.ErrNotExist) {
-		return fmt.Errorf("failed to unset metadata key %q on %q: %w", mounterKey, rv, err)
 	}
 
 	return nil
@@ -2688,7 +2347,7 @@ func (rv *rbdVolume) PrepareVolumeForSnapshot(ctx context.Context, cr *util.Cred
 // getUsedBytes returns the logical used bytes of the rbd image by iterating over
 // the image using DiffIterate API.
 func (rv *rbdVolume) getUsedBytes(ctx context.Context) (uint64, error) {
-	img, err := rv.openReadOnly()
+	img, err := rv.open()
 	if err != nil {
 		return 0, err
 	}
@@ -2704,7 +2363,7 @@ func (rv *rbdVolume) getUsedBytes(ctx context.Context) (uint64, error) {
 			Length:        uint64(rv.VolSize),
 			IncludeParent: librbd.IncludeParent,
 			WholeObject:   librbd.EnableWholeObject,
-			Callback: func(o, l uint64, _ int, _ any) int {
+			Callback: func(o, l uint64, _ int, _ interface{}) int {
 				usedBytes += l
 
 				return 0
@@ -2719,79 +2378,4 @@ func (rv *rbdVolume) getUsedBytes(ctx context.Context) (uint64, error) {
 		rv, rv.VolSize, end.Sub(start).Seconds())
 
 	return usedBytes, nil
-}
-
-// UsesNBDMounter checks if the volume uses the rbd-nbd mounter.
-// If the Mounter field is not set, it attempts to fetch it from the image metadata.
-// Returns rbderrors.ErrMounterUnknown if no mounter metadata is stored (e.g., for
-// volumes created before mounter tracking was added).
-func (rv *rbdVolume) UsesNBDMounter(ctx context.Context) (bool, error) {
-	// If Mounter is already set, use it
-	if rv.Mounter != "" {
-		return rv.Mounter == rbdNbdMounter, nil
-	}
-
-	// Try to fetch mounter from metadata
-	mounter, err := rv.GetMetadata(mounterKey)
-	if err != nil {
-		if errors.Is(err, librbd.ErrNotExist) {
-			// No mounter metadata stored - likely a volume created before mounter tracking
-			log.DebugLog(ctx, "no mounter metadata found for volume %s", rv.VolID)
-
-			return false, rbderrors.ErrMounterUnknown
-		}
-
-		return false, fmt.Errorf("failed to get mounter metadata: %w", err)
-	}
-
-	// Cache the mounter value
-	if mounter != "" {
-		rv.Mounter = mounter
-	}
-
-	return rv.Mounter == rbdNbdMounter, nil
-}
-
-func (rv *rbdVolume) modifyVolumeAttributes(
-	ctx context.Context,
-	newMutableParameters map[string]string,
-) error {
-	image, err := rv.open()
-	if err != nil {
-		return err
-	}
-	defer image.Close() //nolint:errcheck // not a critical failure
-
-	// QoS handlers implement different QoS strategies:
-	// - cgroupQoSHandler: cgroup v2 QoS for krbd mounter
-	// - nbdQoSHandler: traditional NBD QoS for rbd-nbd mounter
-	//
-	// Note: ControllerModifyVolume validates that only one type is set at a time.
-	handlers := []QoSHandler{
-		newCgroupQoSHandler(rv),
-		newNBDQoSHandler(rv),
-	}
-
-	// Find and apply the QoS type present in the request.
-	// Unrecognized keys are already rejected by validateQoSParameters.
-	for _, handler := range handlers {
-		if handler.HasParams(newMutableParameters) {
-			// Validate parameters before applying.
-			if err := handler.Validate(newMutableParameters); err != nil {
-				return fmt.Errorf("%w: %w", rbderrors.ErrInvalidArgument, err)
-			}
-
-			// Apply the QoS settings.
-			return handler.Apply(ctx, newMutableParameters)
-		}
-	}
-
-	// No QoS parameters in the request: leave any existing QoS untouched. The CSI
-	// mutable_parameters contract forbids modifying a volume based on the absence
-	// of keys, so QoS is never cleared implicitly here. To remove a limit, the CO
-	// specifies that key explicitly: "max" for cgroup v2 QoS (krbd) or "0" for
-	// traditional NBD QoS (rbd-nbd).
-	log.DebugLog(ctx, "no QoS parameters in request, leaving existing QoS unchanged for volume %s", rv.VolID)
-
-	return nil
 }

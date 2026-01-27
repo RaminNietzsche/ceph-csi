@@ -16,14 +16,14 @@ Devin Ridge ([@dridge93](https://github.com/dridge93)).
 - [Goals and non-goals](#goals-and-non-goals)
 - [How it works today](#how-it-works-today)
 - [Proposal](#proposal)
-- [Configuration model](#configuration-model)
-- [Cluster selection](#cluster-selection)
-- [Volume binding mode](#volume-binding-mode)
-- [Per-operation behaviour](#per-operation-behaviour)
-- [Per-cluster secrets](#per-cluster-secrets)
-- [Driver coverage](#driver-coverage)
-- [Nodes without topology labels](#nodes-without-topology-labels)
-- [Backward compatibility and upgrade](#backward-compatibility-and-upgrade)
+  - [Configuration model](#configuration-model)
+  - [Cluster selection](#cluster-selection)
+  - [Volume binding mode](#volume-binding-mode)
+  - [Per-operation behaviour](#per-operation-behaviour)
+  - [Per-cluster secrets](#per-cluster-secrets)
+  - [Driver coverage](#driver-coverage)
+  - [Nodes without topology labels](#nodes-without-topology-labels)
+  - [Backward compatibility and upgrade](#backward-compatibility-and-upgrade)
 - [Lab validation](#lab-validation-5177-test-reports)
 - [Test plan](#test-plan)
 - [Open questions](#open-questions)
@@ -119,16 +119,16 @@ Goals:
 
 1. One StorageClass can provision on several Ceph clusters, chosen from the
    topology of the selected node.
-1. Every later operation on the volume stays on the cluster that created it, and
+2. Every later operation on the volume stays on the cluster that created it, and
    the PV can only be used from nodes in the topology of that cluster
    (`PV.spec.nodeAffinity`).
-1. Per-cluster credentials work end to end (create, delete, expand, snapshot,
+3. Per-cluster credentials work end to end (create, delete, expand, snapshot,
    stage), without giving the node plugin the provisioner's admin credentials.
-1. One design for RBD and CephFS, with the NFS and NVMe-oF consequences stated
+4. One design for RBD and CephFS, with the NFS and NVMe-oF consequences stated
    (Rakshith-R,
    [#5986](https://github.com/ceph/ceph-csi/pull/5986#issuecomment-4205447100)).
-1. Existing single-cluster StorageClasses and PVs keep working unchanged.
-1. A clear error when no cluster serves the requested topology (acceptance
+5. Existing single-cluster StorageClasses and PVs keep working unchanged.
+6. A clear error when no cluster serves the requested topology (acceptance
    criterion 7 of #5177).
 
 Non-goals (for now):
@@ -367,23 +367,23 @@ Proposed rules:
 
 1. Candidates are the ConfigMap entries whose `topologyID` equals the
    StorageClass `topologyID`.
-1. Use only the **first** entry of `accessibility_requirements.preferred`. The
+2. Use only the **first** entry of `accessibility_requirements.preferred`. The
    CSI spec orders `Preferred` by preference, and the external-provisioner puts
    the selected node first for delayed binding.
-1. Match its segments against each candidate: compare label names without the
+3. Match its segments against each candidate: compare label names without the
    driver prefix; within a `topologyDomainLabels` item all keys must match, and a
    candidate matches if any item matches.
-1. Exactly one candidate must match. Zero matches: fail with
+4. Exactly one candidate must match. Zero matches: fail with
    `InvalidArgument` and a message that names the topology and the
    `topologyID`, for example
    `no Ceph cluster with topologyID "zones" serves topology {zone=zone-c}`.
    More than one match: also fail (a ConfigMap error), naming the clusters,
    instead of picking one silently. Use `InvalidArgument` so the
    external-provisioner surfaces a clear FailedScheduling-style event.
-1. If `Preferred` is empty, use `Requisite` only when it has exactly one entry;
+5. If `Preferred` is empty, use `Requisite` only when it has exactly one entry;
    otherwise fail with the same kind of error. With v6.3.0 delayed binding this
    should not occur; kept as a defensive check.
-1. No fallback to other `Preferred` or `Requisite` entries.
+6. No fallback to other `Preferred` or `Requisite` entries.
 
 `CreateVolumeResponse.AccessibleTopology` contains *all* topology items of the
 selected cluster (a cluster may serve several zones), using the prefixed
@@ -450,20 +450,19 @@ Proposal for the first version, which needs no change in Kubernetes:
 
 1. **Topology StorageClasses and snapshot classes do not set `*-secret-*`
    parameters.** The sidecars then send no secrets.
-1. **ConfigMap references per cluster.** Each cluster entry has optional
+2. **ConfigMap references per cluster.** Each cluster entry has optional
    secret references (name and namespace only, never the content):
    `provisionerSecretRef` (create, delete, expand, snapshot) and
    `nodeStageSecretRef` (stage). This extends the precedent of
    `controllerPublishSecretRef` and `nodePublishSecretRef`
    (`api/deploy/kubernetes/csi-config-map.go#L23-L70`).
-1. **Resolution order** in the driver, for any operation on a volume or
+3. **Resolution order** in the driver, for any operation on a volume or
    snapshot with cluster `X`:
-
-    1. secrets in the request, if present (this keeps today's single-cluster
-       classes unchanged);
-    1. the reference of cluster `X` in the ConfigMap, read with `k8s.GetSecret`;
-    1. an optional hint in the volume context (below), for stage only.
-1. **Volume context hint (dridge93's idea).** dridge93's branch stores the secret
+   1. secrets in the request, if present (this keeps today's single-cluster
+      classes unchanged);
+   2. the reference of cluster `X` in the ConfigMap, read with `k8s.GetSecret`;
+   3. an optional hint in the volume context (below), for stage only.
+4. **Volume context hint (dridge93's idea).** dridge93's branch stores the secret
    name of the selected cluster in the volume context at `CreateVolume`
    (`clusterSecretName`) and uses it at `NodeStageVolume`
    ([#6116, controllerserver.go#L292-L293 at `a217700`](https://github.com/dridge93/ceph-csi/tree/multi-cluster-support),
@@ -478,25 +477,24 @@ Proposal for the first version, which needs no change in Kubernetes:
    ConfigMap reference wins over the hint when both exist, and the hint is
    only used when the ConfigMap has no `nodeStageSecretRef`. Whether to ship the
    hint at all is an open question.
-1. **Least privilege.** The node plugin must not need the provisioner's
+5. **Least privilege.** The node plugin must not need the provisioner's
    (admin-like) credentials. The `nodeStageSecretRef` secret should hold a
    Ceph user with only the capabilities needed to map and mount. In the lab,
    falling back to the provisioner secret gave `EPERM` on CephFS writes with
    typical Rook provisioner caps (report 2/4, item c.3).
-1. **RBAC.** To read those secrets, the node plugin ClusterRole needs `get`,
+6. **RBAC.** To read those secrets, the node plugin ClusterRole needs `get`,
    `list` and `watch` on `secrets` (the deploy manifest has it,
    `deploy/cephfs/kubernetes/csi-nodeplugin-rbac.yaml`; the CephFS chart only
    grants it when `encryptionKMSConfig` is set and `rbac.leastPrivileges` is
    not, `charts/ceph-csi-cephfs/templates/nodeplugin-clusterrole.yaml#L21`,
-   report 2/4, item a). The chart should grant it when topology classes are
-   used, and should be restricted to the namespace(s) that hold the secrets (a
-   `Role` where
+   report 2/4, item a). The chart should grant it when topology classes are used, and
+   should be restricted to the namespace(s) that hold the secrets (a `Role` where
    possible) **[UNCERTAIN]**: exact chart structure.
    Note that `k8s.GetSecret` on `devel` does a direct `Get`
    (`internal/util/k8s/secrets.go#L157`; the cache is disabled with a FIXME),
    while the WMP branch is based on an older merge base where it starts an
    informer, which is why `list` and `watch` mattered in the lab.
-1. **Errors.** If the secret cannot be read, return the real error (not found,
+7. **Errors.** If the secret cannot be read, return the real error (not found,
    forbidden), not "provided secret is empty" (report 2/4, item g).
 
 **Possible Kubernetes follow-up** (not a blocker): ask kubernetes-csi to allow
@@ -714,8 +712,8 @@ implementation using the
 
 1. TC-01..03, TC-04, TC-05A/B/C/D, TC-06..TC-11, TC-14 (map to numbered list in
    [Lab validation](#lab-validation-5177-test-reports)).
-1. TC-09A/B zone outage behaviour (acceptance for #5177 item 2).
-1. Legacy single-cluster and upgrade (TC-12..14).
+2. TC-09A/B zone outage behaviour (acceptance for #5177 item 2).
+3. Legacy single-cluster and upgrade (TC-12..14).
 
 Whether CI can host three Ceph clusters is an open question (see below).
 An interim option is a separate, manually triggered job, or the documented lab
@@ -726,23 +724,23 @@ procedure run by contributors.
 1. **Config model.** Is Option B (ConfigMap plus `topologyID`) what
    Rakshith-R meant, and acceptable to the maintainers? Should Option A's
    `clusterIDs` StorageClass syntax be kept in addition? (Recommendation: no.)
-1. **Rook and ceph-csi-operator.** Who generates `topologyID`,
+2. **Rook and ceph-csi-operator.** Who generates `topologyID`,
    `topologyDomainLabels` and the secret references? Does travisn or the operator
    team agree with the schema? (travisn has asked about the scenario and said
    he is not against the feature.)
-1. **Secrets.** Is "driver reads the Secret named in the ConfigMap" acceptable
+3. **Secrets.** Is "driver reads the Secret named in the ConfigMap" acceptable
    for delete, expand and snapshot, given the existing publish-secret precedent?
    Should a kubernetes-csi change be pursued first? Should the volume context
    hint be shipped?
-1. **Error codes** for no-match and for cross-cluster restore.
-1. **NFS and NVMe-oF**: what per-cluster configuration is needed, and who can
+4. **Error codes** for no-match and for cross-cluster restore.
+5. **NFS and NVMe-oF**: what per-cluster configuration is needed, and who can
    review it?
-1. **Group snapshots**: derive the cluster from the sources, or require a
+6. **Group snapshots**: derive the cluster from the sources, or require a
    per-cluster class?
-1. **Immediate binding** with `--immediate-topology=true`: ever supported?
-1. **CI**: can the project run a multi-cluster e2e job, and where?
-1. **Node plugin on unlabelled nodes**: keep the fatal error?
-1. **Where does the user-facing documentation go** (`docs/rbd/deploy.md`,
+7. **Immediate binding** with `--immediate-topology=true`: ever supported?
+8. **CI**: can the project run a multi-cluster e2e job, and where?
+9. **Node plugin on unlabelled nodes**: keep the fatal error?
+10. **Where does the user-facing documentation go** (`docs/rbd/deploy.md`,
     `docs/cephfs/deploy.md`) and should the design doc and the user docs be
     reviewed together?
 
@@ -752,22 +750,22 @@ Each step is a small PR that passes CI on its own. Version 1 is complete after
 step 6.
 
 1. **This design document** (this PR). No code.
-1. **Config schema**: add the optional ConfigMap fields (`topologyID`,
+2. **Config schema**: add the optional ConfigMap fields (`topologyID`,
    `topologyDomainLabels`, `provisionerSecretRef`, `nodeStageSecretRef`) and
    getters with unit tests. No behaviour change.
-1. **Selection + RBD `CreateVolume`**: the selection function (including the
+3. **Selection + RBD `CreateVolume`**: the selection function (including the
    TC-11 test), relaxed `clusterID` validation, `AccessibleTopology`, `clusterID`
    in the volume context, clear errors. Immediate binding rejected.
-1. **Secrets**: resolution order in RBD for create, delete, expand, snapshot and
+4. **Secrets**: resolution order in RBD for create, delete, expand, snapshot and
    stage, RBAC in manifests and charts, the secret error reporting.
-1. **RBD snapshots, restore, clone, group snapshots**: pin to the source
+5. **RBD snapshots, restore, clone, group snapshots**: pin to the source
    cluster, optional `clusterID` in the snapshot classes.
-1. **CephFS**: topology capability only with domain labels, topology-aware
+6. **CephFS**: topology capability only with domain labels, topology-aware
    controller, `--immediate-topology=false`, per-cluster `fsName`, same
    secrets and snapshot handling.
-1. **E2E**: multi-cluster scenarios and documentation; user docs in
+7. **E2E**: multi-cluster scenarios and documentation; user docs in
    `docs/rbd` and `docs/cephfs`.
-1. **Follow-ups**: NFS and NVMe-oF, optional kubernetes-csi proposal, further
+8. **Follow-ups**: NFS and NVMe-oF, optional kubernetes-csi proposal, further
    topology features.
 
 Existing fork code should be reused where possible (selection and

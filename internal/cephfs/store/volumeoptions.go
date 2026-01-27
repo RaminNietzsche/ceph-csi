@@ -184,16 +184,18 @@ func extractMounter(dest *string, options map[string]string) error {
 	return nil
 }
 
-func GetClusterInformation(options map[string]string) (*cephcsi.ClusterInfo, error) {
+func GetClusterInformation(
+	options map[string]string,
+	topologyReq *csi.TopologyRequirement,
+) (*cephcsi.ClusterInfo, error) {
 	clusterID, ok := options["clusterID"]
-	if !ok {
-		err := errors.New("clusterID must be set")
-
-		return nil, err
-	}
-
-	if err := validateNonEmptyField(clusterID, "clusterID"); err != nil {
-		return nil, err
+	if !ok || clusterID == "" {
+		// Fallback: try topology-based cluster selection
+		var err error
+		clusterID, err = util.GetClusterIDByTopology(options, util.CsiConfigFile, topologyReq)
+		if err != nil {
+			return nil, errors.New("clusterID must be set or clusterIDs with topology requirements must be provided")
+		}
 	}
 
 	monitors, err := util.Mons(util.CsiConfigFile, clusterID)
@@ -242,9 +244,9 @@ func fmtBackingSnapshotOptionMismatch(optName, expected, actual string) error {
 // - clusterID must be set
 // - monitors must be set
 // - fsName must be set.
-func getVolumeOptions(vo map[string]string) (*VolumeOptions, error) {
+func getVolumeOptions(vo map[string]string, topologyReq *csi.TopologyRequirement) (*VolumeOptions, error) {
 	opts := VolumeOptions{}
-	clusterData, err := GetClusterInformation(vo)
+	clusterData, err := GetClusterInformation(vo, topologyReq)
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +269,7 @@ func NewVolumeOptions(
 	ctx context.Context,
 	requestName,
 	clusterName string,
+	setMetadata bool,
 	req *csi.CreateVolumeRequest,
 	cr *util.Credentials,
 ) (*VolumeOptions, error) {
@@ -277,7 +280,7 @@ func NewVolumeOptions(
 	)
 
 	volOptions := req.GetParameters()
-	opts, err = getVolumeOptions(volOptions)
+	opts, err = getVolumeOptions(volOptions, req.GetAccessibilityRequirements())
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +362,7 @@ func NewVolumeOptions(
 
 		opts.BackingSnapshotID = req.GetVolumeContentSource().GetSnapshot().GetSnapshotId()
 
-		err = opts.populateVolumeOptionsFromBackingSnapshot(ctx, cr, req.GetSecrets(), clusterName)
+		err = opts.populateVolumeOptionsFromBackingSnapshot(ctx, cr, req.GetSecrets(), clusterName, setMetadata)
 		if err != nil {
 			return nil, err
 		}
@@ -377,9 +380,9 @@ func IsShallowVolumeSupported(req *csi.CreateVolumeRequest) bool {
 }
 
 func IsVolumeCreateRO(caps []*csi.VolumeCapability) bool {
-	for _, capability := range caps {
-		if capability.GetAccessMode() != nil {
-			switch capability.GetAccessMode().GetMode() { //nolint:exhaustive // only check what we want
+	for _, cap := range caps {
+		if cap.GetAccessMode() != nil {
+			switch cap.GetAccessMode().GetMode() { //nolint:exhaustive // only check what we want
 			case csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
 				csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY:
 				return true
@@ -399,6 +402,7 @@ func NewVolumeOptionsFromVolID(
 	volID string,
 	volOpt, secrets map[string]string,
 	clusterName string,
+	setMetadata bool,
 ) (*VolumeOptions, *VolumeIdentifier, error) {
 	var (
 		vi         util.CSIIdentifier
@@ -510,9 +514,9 @@ func NewVolumeOptionsFromVolID(
 	volOptions.SubVolume.VolID = vid.FsSubvolName
 
 	if volOptions.BackingSnapshot {
-		err = volOptions.populateVolumeOptionsFromBackingSnapshot(ctx, cr, secrets, clusterName)
+		err = volOptions.populateVolumeOptionsFromBackingSnapshot(ctx, cr, secrets, clusterName, setMetadata)
 	} else {
-		err = volOptions.populateVolumeOptionsFromSubvolume(ctx, clusterName)
+		err = volOptions.populateVolumeOptionsFromSubvolume(ctx, clusterName, setMetadata)
 	}
 
 	if volOpt == nil && imageAttributes.KmsID != "" && volOptions.Encryption == nil {
@@ -528,8 +532,9 @@ func NewVolumeOptionsFromVolID(
 func (vo *VolumeOptions) populateVolumeOptionsFromSubvolume(
 	ctx context.Context,
 	clusterName string,
+	setMetadata bool,
 ) error {
-	vol := core.NewSubVolume(vo.conn, &vo.SubVolume, vo.ClusterID, clusterName)
+	vol := core.NewSubVolume(vo.conn, &vo.SubVolume, vo.ClusterID, clusterName, setMetadata)
 
 	var info *core.Subvolume
 	info, err := vol.GetSubVolumeInfo(ctx)
@@ -551,6 +556,7 @@ func (vo *VolumeOptions) populateVolumeOptionsFromBackingSnapshot(
 	cr *util.Credentials,
 	secrets map[string]string,
 	clusterName string,
+	setMetadata bool,
 ) error {
 	// As of CephFS snapshot v2 API, snapshots may be found in two locations:
 	//
@@ -573,7 +579,7 @@ func (vo *VolumeOptions) populateVolumeOptionsFromBackingSnapshot(
 	}
 
 	parentBackingSnapVolOpts, _, snapID, err := NewSnapshotOptionsFromID(ctx,
-		vo.BackingSnapshotID, cr, secrets, clusterName)
+		vo.BackingSnapshotID, cr, secrets, clusterName, setMetadata)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve backing snapshot %s: %w", vo.BackingSnapshotID, err)
 	}
@@ -740,7 +746,7 @@ func NewVolumeOptionsFromStaticVolume(
 	// store NOT of static boolean
 	opts.ProvisionVolume = !staticVol
 
-	clusterData, err := GetClusterInformation(options)
+	clusterData, err := GetClusterInformation(options, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -807,6 +813,7 @@ func NewSnapshotOptionsFromID(
 	cr *util.Credentials,
 	secrets map[string]string,
 	clusterName string,
+	setMetadata bool,
 ) (*VolumeOptions, *core.SnapshotInfo, *SnapshotIdentifier, error) {
 	var (
 		vi         util.CSIIdentifier
@@ -885,7 +892,7 @@ func NewSnapshotOptionsFromID(
 
 	volOptions.SubVolume.VolID = sid.FsSubvolName
 	volOptions.Owner = imageAttributes.Owner
-	vol := core.NewSubVolume(volOptions.conn, &volOptions.SubVolume, volOptions.ClusterID, clusterName)
+	vol := core.NewSubVolume(volOptions.conn, &volOptions.SubVolume, volOptions.ClusterID, clusterName, setMetadata)
 
 	if imageAttributes.KmsID != "" && volOptions.Encryption == nil {
 		err = volOptions.ConfigureEncryption(ctx, imageAttributes.KmsID, secrets)
@@ -902,7 +909,7 @@ func NewSnapshotOptionsFromID(
 	volOptions.Size = subvolInfo.BytesQuota
 	volOptions.RootPath = subvolInfo.Path
 	snap := core.NewSnapshot(volOptions.conn, sid.FsSnapshotName,
-		volOptions.ClusterID, clusterName, &volOptions.SubVolume)
+		volOptions.ClusterID, clusterName, setMetadata, &volOptions.SubVolume)
 	info, err := snap.GetSnapshotInfo(ctx)
 	if err != nil {
 		return &volOptions, nil, &sid, err
