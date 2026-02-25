@@ -82,6 +82,9 @@ const (
 	// clusterNameKey cluster Key, set on RBD image.
 	clusterNameKey = "csi.ceph.com/cluster/name"
 
+	// mounterKey is the key used to store the mounter type.
+	mounterKey = "csi.ceph.com/mounter"
+
 	// clientAddressKey is the key used to store the client address.
 	// starts with `.` to avoid copying it to the mirrored image.
 	clientAddressKey = ".rbd.csi.ceph.com/clientaddress"
@@ -89,6 +92,10 @@ const (
 	// userIdMappingKey is the key used to store the userID mapping.
 	// starts with `.` to avoid copying it to the mirrored image.
 	userIdMappingKey = ".rbd.csi.ceph.com/userid"
+
+	// serviceAccountKey is the key used to restrict volume access to a specific
+	// Kubernetes service account. starts with `.` to avoid copying it to the mirrored image.
+	serviceAccountKey = ".rbd.csi.ceph.com/serviceaccount"
 
 	// Suffix added to the temp cloned image name.
 	// This will always be (rbd image name + "-temp").
@@ -156,8 +163,6 @@ type rbdImage struct {
 	// an opened IOContext, call .openIoctx() before using
 	ioctx *rados.IOContext
 
-	// Set metadata on volume
-	EnableMetadata bool
 	// ParentInTrash indicates the parent image is in trash.
 	ParentInTrash bool
 
@@ -178,6 +183,7 @@ type rbdVolume struct {
 	// VolName and MonValueFromSecret are retained from older plugin versions (<= 1.0.0)
 	// for backward compatibility reasons
 	TopologyPools       *[]util.TopologyConstrainedPool
+	ClusterTopologies   *[]util.ClusterTopology
 	TopologyRequirement *csi.TopologyRequirement
 	Topology            map[string]string
 	// DataPool is where the data for images in `Pool` are stored, this is used as the `--data-pool`
@@ -192,6 +198,7 @@ type rbdVolume struct {
 	LogStrategy        string
 	VolName            string
 	MonValueFromSecret string
+	ClusterSecretName  string
 	// Network namespace file path to execute nsenter command
 	NetNamespaceFilePath string
 	// RequestedVolSize has the size of the volume requested by the user and
@@ -532,6 +539,47 @@ func (ri *rbdImage) getImageID() error {
 		return err
 	}
 	ri.ImageID = id
+
+	return nil
+}
+
+// getDataPoolID returns the pool ID where the image data is stored.
+// For an image with an erasure-coded data pool, this returns the EC poolID.
+// For an image without a separate data pool, this returns the regular poolID.
+func (ri *rbdImage) getDataPoolID() (int64, error) {
+	image, err := ri.open()
+	if err != nil {
+		return util.InvalidPoolID, err
+	}
+	defer image.Close() //nolint:errcheck // not a critical failure
+
+	return image.GetDataPoolID()
+}
+
+// populateDataPool retrieves and sets the data pool name for the volume.
+// This ensures the DataPool field is populated so that clone and snapshot
+// preserve the data pool configuration.
+func (rv *rbdVolume) populateDataPool(ctx context.Context, cr *util.Credentials, poolId int64) error {
+	dataPoolID, err := rv.getDataPoolID()
+	if err != nil {
+		log.ErrorLog(ctx, "failed to get data pool ID for volume %s: %v", rv, err)
+
+		return err
+	}
+	if poolId == dataPoolID {
+		return nil
+	}
+
+	dataPoolName, err := util.GetPoolName(rv.Monitors, cr, dataPoolID)
+	if err != nil {
+		log.ErrorLog(ctx, "failed to get data pool name for volume %s (pool ID %d): %v",
+			rv, dataPoolID, err)
+
+		return err
+	}
+
+	rv.DataPool = dataPoolName
+	log.DebugLog(ctx, "set data pool %q for volume %s", dataPoolName, rv)
 
 	return nil
 }
@@ -1113,7 +1161,7 @@ func genSnapFromSnapID(
 	}()
 
 	if imageAttributes.KmsID != "" && imageAttributes.EncryptionType == crypto.EncryptionTypeBlock {
-		err = rbdSnap.configureBlockEncryption(imageAttributes.KmsID, secrets, nil)
+		err = rbdSnap.configureBlockEncryption(imageAttributes.KmsID, secrets)
 		if err != nil {
 			return rbdSnap, fmt.Errorf("failed to configure block encryption for "+
 				"%q: %w", rbdSnap, err)
@@ -1215,7 +1263,7 @@ func generateVolumeFromVolumeID(
 	rbdVol.Owner = imageAttributes.Owner
 
 	if imageAttributes.KmsID != "" && imageAttributes.EncryptionType == crypto.EncryptionTypeBlock {
-		err = rbdVol.configureBlockEncryption(imageAttributes.KmsID, secrets, nil)
+		err = rbdVol.configureBlockEncryption(imageAttributes.KmsID, secrets)
 		if err != nil {
 			return rbdVol, err
 		}
@@ -1242,8 +1290,16 @@ func generateVolumeFromVolumeID(
 		}
 	}
 	err = rbdVol.getImageInfo()
+	if err != nil {
+		return rbdVol, err
+	}
 
-	return rbdVol, err
+	err = rbdVol.populateDataPool(ctx, cr, vi.LocationID)
+	if err != nil {
+		return rbdVol, err
+	}
+
+	return rbdVol, nil
 }
 
 // ShouldRetryVolumeGeneration determines whether the process of finding or generating
@@ -1374,7 +1430,6 @@ func genVolFromVolumeOptions(
 	ctx context.Context,
 	volOptions map[string]string,
 	disableInUseChecks, checkClusterIDMapping bool,
-	topologyReq *csi.TopologyRequirement,
 ) (*rbdVolume, error) {
 	var (
 		ok         bool
@@ -1387,7 +1442,9 @@ func genVolFromVolumeOptions(
 	rbdVol.Pool, ok = volOptions["pool"]
 	if !ok {
 		if _, ok = volOptions["topologyConstrainedPools"]; !ok {
-			return nil, errors.New("empty pool name or topologyConstrainedPools to provision volume")
+			if _, ok = volOptions["clusterTopologyConfigMap"]; !ok {
+				return nil, errors.New("empty pool name, topologyConstrainedPools, or clusterTopologyConfigMap to provision volume")
+			}
 		}
 	}
 
@@ -1398,27 +1455,24 @@ func genVolFromVolumeOptions(
 
 	clusterID, err := util.GetClusterID(volOptions)
 	if err != nil {
-		// Fallback: try topology-based cluster selection.
-		// GetClusterIDAndTopologyByTopology returns the topology labels directly
-		// from the matched config entry, which is correct even when the same
-		// clusterID appears multiple times with different topology labels.
-		var matchedTopology map[string]string
-		clusterID, matchedTopology, err = util.GetClusterIDAndTopologyByTopology(volOptions, util.CsiConfigFile, topologyReq)
-		if err != nil {
+		if _, ok := volOptions["clusterTopologyConfigMap"]; !ok {
 			return nil, err
 		}
-		rbdVol.Topology = matchedTopology
 	}
 	rbdVol.Monitors, rbdVol.ClusterID, err = util.GetMonsAndClusterID(ctx, clusterID, checkClusterIDMapping)
 	if err != nil {
-		log.ErrorLog(ctx, "failed getting mons (%s)", err)
+		if _, ok := volOptions["clusterTopologyConfigMap"]; !ok {
+			log.ErrorLog(ctx, "failed getting mons (%s)", err)
 
-		return nil, err
+			return nil, err
+		}
 	}
 
 	rbdVol.RadosNamespace, err = util.GetRBDRadosNamespace(util.CsiConfigFile, rbdVol.ClusterID)
 	if err != nil {
-		return nil, err
+		if _, ok := volOptions["clusterTopologyConfigMap"]; !ok {
+			return nil, err
+		}
 	}
 	if rbdVol.Mounter, ok = volOptions["mounter"]; !ok {
 		rbdVol.Mounter = rbdDefaultMounter
@@ -2248,10 +2302,6 @@ func genVolFromVolIDWithMigration(
 
 // setAllMetadata set all the metadata from arg parameters on RBD image.
 func (rv *rbdVolume) setAllMetadata(parameters map[string]string) error {
-	if !rv.EnableMetadata {
-		return nil
-	}
-
 	for k, v := range parameters {
 		err := rv.SetMetadata(k, v)
 		if err != nil {
@@ -2264,6 +2314,14 @@ func (rv *rbdVolume) setAllMetadata(parameters map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("failed to set metadata key %q, value %q on image: %w",
 				clusterNameKey, rv.ClusterName, err)
+		}
+	}
+
+	if rv.Mounter != "" {
+		err := rv.SetMetadata(mounterKey, rv.Mounter)
+		if err != nil {
+			return fmt.Errorf("failed to set metadata key %q, value %q on image: %w",
+				mounterKey, rv.Mounter, err)
 		}
 	}
 
@@ -2282,6 +2340,11 @@ func (rv *rbdVolume) unsetAllMetadata(keys []string) error {
 	err := rv.RemoveMetadata(clusterNameKey)
 	if err != nil && !errors.Is(err, librbd.ErrNotExist) {
 		return fmt.Errorf("failed to unset metadata key %q on %q: %w", clusterNameKey, rv, err)
+	}
+
+	err = rv.RemoveMetadata(mounterKey)
+	if err != nil && !errors.Is(err, librbd.ErrNotExist) {
+		return fmt.Errorf("failed to unset metadata key %q on %q: %w", mounterKey, rv, err)
 	}
 
 	return nil
@@ -2368,7 +2431,7 @@ func (rv *rbdVolume) getUsedBytes(ctx context.Context) (uint64, error) {
 			Length:        uint64(rv.VolSize),
 			IncludeParent: librbd.IncludeParent,
 			WholeObject:   librbd.EnableWholeObject,
-			Callback: func(o, l uint64, _ int, _ interface{}) int {
+			Callback: func(o, l uint64, _ int, _ any) int {
 				usedBytes += l
 
 				return 0
@@ -2383,4 +2446,63 @@ func (rv *rbdVolume) getUsedBytes(ctx context.Context) (uint64, error) {
 		rv, rv.VolSize, end.Sub(start).Seconds())
 
 	return usedBytes, nil
+}
+
+// UsesNBDMounter checks if the volume uses the rbd-nbd mounter.
+// If the Mounter field is not set, it attempts to fetch it from the image metadata.
+// Returns rbderrors.ErrMounterUnknown if no mounter metadata is stored (e.g., for
+// volumes created before mounter tracking was added).
+func (rv *rbdVolume) UsesNBDMounter(ctx context.Context) (bool, error) {
+	// If Mounter is already set, use it
+	if rv.Mounter != "" {
+		return rv.Mounter == rbdNbdMounter, nil
+	}
+
+	// Try to fetch mounter from metadata
+	mounter, err := rv.GetMetadata(mounterKey)
+	if err != nil {
+		if errors.Is(err, librbd.ErrNotExist) {
+			// No mounter metadata stored - likely a volume created before mounter tracking
+			log.DebugLog(ctx, "no mounter metadata found for volume %s", rv.VolID)
+
+			return false, rbderrors.ErrMounterUnknown
+		}
+
+		return false, fmt.Errorf("failed to get mounter metadata: %w", err)
+	}
+
+	// Cache the mounter value
+	if mounter != "" {
+		rv.Mounter = mounter
+	}
+
+	return rv.Mounter == rbdNbdMounter, nil
+}
+
+func (rv *rbdVolume) modifyVolumeAttributes(
+	ctx context.Context,
+	newMutableParameters map[string]string,
+) error {
+	image, err := rv.open()
+	if err != nil {
+		return err
+	}
+	defer image.Close() //nolint:errcheck // not a critical failure
+
+	err = rv.SetQOS(ctx, newMutableParameters)
+	if err != nil {
+		return err
+	}
+
+	err = rv.ApplyQOS(ctx)
+	if err != nil {
+		return err
+	}
+
+	err = rv.SaveQOS(ctx, newMutableParameters)
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
