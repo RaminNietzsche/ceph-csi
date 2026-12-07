@@ -286,7 +286,7 @@ func initStaticVol(
 		volID = volCtx["imageName"]
 	}
 
-	rv, err := genVolFromVolumeOptions(ctx, volCtx, disableInUseChecks, true)
+	rv, err := genVolFromVolumeOptions(ctx, volCtx, disableInUseChecks, true, nil)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -366,7 +366,14 @@ func (ns *NodeServer) NodeStageVolume(
 	}
 
 	volID := req.GetVolumeId()
-	cr, err := util.NewUserCredentialsWithMigration(req.GetSecrets())
+	volCtx := req.GetVolumeContext()
+	clusterID := volCtx[util.ClusterIDKey]
+	stageSecrets, err := util.NodeStageSecretsForCluster(
+		req.GetSecrets(), clusterID, util.DriverKindRBD, volCtx)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	cr, err := util.NewUserCredentialsWithMigration(stageSecrets)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

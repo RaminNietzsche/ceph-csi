@@ -81,19 +81,32 @@ func (cs *ControllerServer) validateVolumeReq(ctx context.Context, req *csi.Crea
 		return status.Error(codes.InvalidArgument, "volume Capabilities cannot be empty")
 	}
 	options := req.GetParameters()
-	if value, ok := options["clusterID"]; !ok || value == "" {
+	if err := util.ValidateTopologyStorageClassParameters(options); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := util.ValidateTopologyCreateRequirements(options, req.GetAccessibilityRequirements()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	hasTopology := util.HasTopologyIDParameter(options)
+	clusterIDVal, hasClusterID := options["clusterID"]
+	if !hasClusterID && !hasTopology {
+		return status.Error(codes.InvalidArgument, "missing clusterID or topologyID to provision volume from")
+	}
+	if hasClusterID && clusterIDVal == "" {
 		return status.Error(codes.InvalidArgument, "empty cluster ID to provision volume from")
 	}
-	poolValue, poolOK := options["pool"]
-	topologyConstrainedPoolsValue, topologyOK := options["topologyConstrainedPools"]
-	if !poolOK {
-		if topologyOK && topologyConstrainedPoolsValue == "" {
-			return status.Error(codes.InvalidArgument, "empty pool name or topologyConstrainedPools to provision volume")
-		} else if !topologyOK {
+	if !hasTopology {
+		poolValue, poolOK := options["pool"]
+		topologyConstrainedPoolsValue, topologyOK := options["topologyConstrainedPools"]
+		if !poolOK {
+			if topologyOK && topologyConstrainedPoolsValue == "" {
+				return status.Error(codes.InvalidArgument, "empty pool name or topologyConstrainedPools to provision volume")
+			} else if !topologyOK {
+				return status.Error(codes.InvalidArgument, "missing or empty pool name to provision volume from")
+			}
+		} else if poolValue == "" {
 			return status.Error(codes.InvalidArgument, "missing or empty pool name to provision volume from")
 		}
-	} else if poolValue == "" {
-		return status.Error(codes.InvalidArgument, "missing or empty pool name to provision volume from")
 	}
 	if value, ok := options["dataPool"]; ok && value == "" {
 		return status.Error(codes.InvalidArgument, "empty datapool name to provision volume from")
@@ -255,7 +268,8 @@ func (cs *ControllerServer) parseVolCreateRequest(
 		ctx,
 		req.GetParameters(),
 		isMultiWriter && isBlock,
-		false)
+		false,
+		req.GetAccessibilityRequirements())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -316,6 +330,21 @@ func (cs *ControllerServer) parseVolCreateRequest(
 		}
 	}
 
+	if cr == nil || len(req.GetSecrets()) == 0 {
+		provisionerSecrets, sErr := util.ProvisionerSecretsForCluster(
+			req.GetSecrets(), rbdVol.ClusterID, util.DriverKindRBD)
+		if sErr != nil {
+			return nil, status.Error(codes.InvalidArgument, sErr.Error())
+		}
+		if cr != nil {
+			cr.DeleteCredentials()
+		}
+		cr, err = util.NewUserCredentialsWithMigration(provisionerSecrets)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+
 	err = rbdVol.Connect(cr)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to connect to volume %v: %v", rbdVol.RbdImageName, err)
@@ -358,12 +387,15 @@ func (rbdVol *rbdVolume) ToCSI(ctx context.Context) (*csi.Volume, error) {
 		vol.VolumeContext["dataPool"] = rbdVol.DataPool
 	}
 
-	if rbdVol.Topology != nil {
-		vol.AccessibleTopology = []*csi.Topology{
-			{
-				Segments: rbdVol.Topology,
-			},
+	if len(rbdVol.AccessibleTopologies) > 0 {
+		for _, zone := range rbdVol.AccessibleTopologies {
+			vol.AccessibleTopology = append(vol.AccessibleTopology, &csi.Topology{Segments: zone})
 		}
+	} else if rbdVol.Topology != nil {
+		vol.AccessibleTopology = []*csi.Topology{{Segments: rbdVol.Topology}}
+	}
+	if rbdVol.ClusterID != "" {
+		vol.VolumeContext["clusterID"] = rbdVol.ClusterID
 	}
 
 	return vol, nil
@@ -445,11 +477,16 @@ func (cs *ControllerServer) CreateVolume(
 	// TODO: create/get a connection from the ConnPool, and do not pass the
 	// credentials to any of the utility functions.
 
-	cr, err := util.NewUserCredentialsWithMigration(req.GetSecrets())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	var cr *util.Credentials
+	if len(req.GetSecrets()) > 0 {
+		cr, err = util.NewUserCredentialsWithMigration(req.GetSecrets())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
-	defer cr.DeleteCredentials()
+	if cr != nil {
+		defer cr.DeleteCredentials()
+	}
 	rbdVol, err := cs.parseVolCreateRequest(ctx, req, cr)
 	if err != nil {
 		return nil, err
@@ -469,6 +506,19 @@ func (cs *ControllerServer) CreateVolume(
 	}
 	defer parentVol.Destroy(ctx)
 	defer rbdSnap.Destroy(ctx)
+
+	if rbdSnap != nil {
+		err = util.ValidateRestoreClusterMatch(rbdVol.ClusterID, rbdSnap.ClusterID)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+	if parentVol != nil {
+		err = util.ValidateRestoreClusterMatch(rbdVol.ClusterID, parentVol.ClusterID)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
 
 	err = updateTopologyConstraints(rbdVol, rbdSnap)
 	if err != nil {
@@ -1137,7 +1187,18 @@ func (cs *ControllerServer) DeleteVolume(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	cr, err := util.NewUserCredentialsWithMigration(req.GetSecrets())
+	deleteSecrets := req.GetSecrets()
+	var vi util.CSIIdentifier
+	if len(deleteSecrets) == 0 {
+		if decErr := vi.DecomposeCSIID(volumeID); decErr == nil {
+			deleteSecrets, err = util.ProvisionerSecretsForCluster(nil, vi.ClusterID, util.DriverKindRBD)
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+
+	cr, err := util.NewUserCredentialsWithMigration(deleteSecrets)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -1790,12 +1851,22 @@ func (cs *ControllerServer) ControllerExpandVolume(
 	}
 	defer cs.VolumeLocks.Release(volID)
 
-	cr, err := util.NewUserCredentialsWithMigration(req.GetSecrets())
+	expandSecrets := req.GetSecrets()
+	if len(expandSecrets) == 0 {
+		var vi util.CSIIdentifier
+		if decErr := vi.DecomposeCSIID(volID); decErr == nil {
+			expandSecrets, err = util.ProvisionerSecretsForCluster(nil, vi.ClusterID, util.DriverKindRBD)
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+	cr, err := util.NewUserCredentialsWithMigration(expandSecrets)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	defer cr.DeleteCredentials()
-	rbdVol, err := genVolFromVolIDWithMigration(ctx, volID, cr, req.GetSecrets())
+	rbdVol, err := genVolFromVolIDWithMigration(ctx, volID, cr, expandSecrets)
 	if err != nil {
 		switch {
 		case errors.Is(err, rbderrors.ErrImageNotFound):
