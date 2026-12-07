@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"syscall"
 
 	osdAdmin "github.com/ceph/go-ceph/common/admin/osd"
@@ -42,9 +43,8 @@ import (
 	rterrors "github.com/ceph/ceph-csi/internal/util/reftracker/errors"
 )
 
-// ControllerServer struct of CEPH CSI driver with supported methods of CSI
-// controller server spec.
-type ControllerServer struct {
+// cephfsControllerServer implements the CSI controller server for the CephFS driver.
+type cephfsControllerServer struct {
 	*csicommon.DefaultControllerServer
 	// A map storing all volumes with ongoing operations so that additional operations
 	// for that same volume (as defined by VolumeID/volume name) return an Aborted error
@@ -63,10 +63,13 @@ type ControllerServer struct {
 
 	// Cluster name
 	ClusterName string
-
-	// Set metadata on volume
-	SetMetadata bool
 }
+
+// Assert required implementation of CSI interfaces.
+var (
+	_ csi.ControllerServer      = &cephfsControllerServer{}
+	_ csi.GroupControllerServer = &cephfsControllerServer{}
+)
 
 // subvolumeMetadataHandler holds the metadata handling functions.
 type subvolumeMetadataHandler struct {
@@ -76,7 +79,7 @@ type subvolumeMetadataHandler struct {
 }
 
 // createBackingVolume creates the backing subvolume and on any error cleans up any created entities.
-func (cs *ControllerServer) createBackingVolume(
+func (cs *cephfsControllerServer) createBackingVolume(
 	ctx context.Context,
 	volOptions,
 	parentVolOpt *store.VolumeOptions,
@@ -86,7 +89,7 @@ func (cs *ControllerServer) createBackingVolume(
 ) error {
 	var err error
 	volClient := core.NewSubVolume(volOptions.GetConnection(),
-		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName, cs.SetMetadata)
+		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName)
 
 	if sID != nil {
 		err = parentVolOpt.CopyEncryptionConfig(ctx, volOptions, sID.SnapshotID, vID.VolumeID)
@@ -115,7 +118,7 @@ func (cs *ControllerServer) createBackingVolume(
 	return nil
 }
 
-func (cs *ControllerServer) createBackingVolumeFromSnapshotSource(
+func (cs *cephfsControllerServer) createBackingVolumeFromSnapshotSource(
 	ctx context.Context,
 	volOptions *store.VolumeOptions,
 	parentVolOpt *store.VolumeOptions,
@@ -131,7 +134,7 @@ func (cs *ControllerServer) createBackingVolumeFromSnapshotSource(
 	defer cs.OperationLocks.ReleaseRestoreLock(sID.SnapshotID)
 
 	if volOptions.BackingSnapshot {
-		if err := store.AddSnapshotBackedVolumeRef(ctx, volOptions, cs.ClusterName, cs.SetMetadata, secrets); err != nil {
+		if err := store.AddSnapshotBackedVolumeRef(ctx, volOptions, cs.ClusterName, secrets); err != nil {
 			log.ErrorLog(ctx, "failed to create snapshot-backed volume from snapshot %s: %v",
 				sID.FsSnapshotName, err)
 
@@ -159,7 +162,7 @@ func (cs *ControllerServer) createBackingVolumeFromSnapshotSource(
 	return nil
 }
 
-func (cs *ControllerServer) createBackingVolumeFromVolumeSource(
+func (cs *cephfsControllerServer) createBackingVolumeFromVolumeSource(
 	ctx context.Context,
 	parentVolOpt *store.VolumeOptions,
 	volClient core.SubVolumeClient,
@@ -186,7 +189,7 @@ func (cs *ControllerServer) createBackingVolumeFromVolumeSource(
 	return nil
 }
 
-func (cs *ControllerServer) checkContentSource(
+func (cs *cephfsControllerServer) checkContentSource(
 	ctx context.Context,
 	req *csi.CreateVolumeRequest,
 	cr *util.Credentials,
@@ -199,10 +202,13 @@ func (cs *ControllerServer) checkContentSource(
 	case *csi.VolumeContentSource_Snapshot:
 		snapshotID := req.GetVolumeContentSource().GetSnapshot().GetSnapshotId()
 		volOpt, _, sid, err := store.NewSnapshotOptionsFromID(ctx, snapshotID, cr,
-			req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+			req.GetSecrets(), cs.ClusterName)
 		if err != nil {
 			if errors.Is(err, cerrors.ErrSnapNotFound) {
 				return nil, nil, nil, status.Error(codes.NotFound, err.Error())
+			}
+			if errors.Is(err, cerrors.ErrInvalidVolID) {
+				return nil, nil, nil, status.Error(codes.InvalidArgument, err.Error())
 			}
 
 			return nil, nil, nil, status.Error(codes.Internal, err.Error())
@@ -213,7 +219,7 @@ func (cs *ControllerServer) checkContentSource(
 		// Find the volume using the provided VolumeID
 		volID := req.GetVolumeContentSource().GetVolume().GetVolumeId()
 		parentVol, pvID, err := store.NewVolumeOptionsFromVolID(ctx,
-			volID, nil, req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+			volID, nil, req.GetSecrets(), cs.ClusterName)
 		if err != nil {
 			if !errors.Is(err, cerrors.ErrVolumeNotFound) {
 				return nil, nil, nil, status.Error(codes.NotFound, err.Error())
@@ -278,13 +284,14 @@ func buildCreateVolumeResponse(
 		ContentSource: req.GetVolumeContentSource(),
 		VolumeContext: volumeContext,
 	}
-	if volOptions.Topology != nil {
-		volume.AccessibleTopology = []*csi.Topology{
-			{
-				Segments: volOptions.Topology,
-			},
+	if len(volOptions.AccessibleTopologies) > 0 {
+		for _, zone := range volOptions.AccessibleTopologies {
+			volume.AccessibleTopology = append(volume.AccessibleTopology, &csi.Topology{Segments: zone})
 		}
+	} else if volOptions.Topology != nil {
+		volume.AccessibleTopology = []*csi.Topology{{Segments: volOptions.Topology}}
 	}
+	volume.VolumeContext["clusterID"] = volOptions.ClusterID
 
 	return &csi.CreateVolumeResponse{Volume: volume}
 }
@@ -292,7 +299,7 @@ func buildCreateVolumeResponse(
 // CreateVolume creates a reservation and the volume in backend, if it is not already present.
 //
 //nolint:gocognit,gocyclo,nestif,cyclop // TODO: reduce complexity
-func (cs *ControllerServer) CreateVolume(
+func (cs *cephfsControllerServer) CreateVolume(
 	ctx context.Context,
 	req *csi.CreateVolumeRequest,
 ) (*csi.CreateVolumeResponse, error) {
@@ -302,9 +309,21 @@ func (cs *ControllerServer) CreateVolume(
 		return nil, err
 	}
 
-	// Configuration
-	secret := req.GetSecrets()
 	requestName := req.GetName()
+
+	var (
+		cr  *util.Credentials
+		err error
+	)
+	if len(req.GetSecrets()) > 0 {
+		cr, err = util.NewAdminCredentials(req.GetSecrets())
+		if err != nil {
+			log.ErrorLog(ctx, "failed to retrieve admin credentials: %v", err)
+
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		defer cr.DeleteCredentials()
+	}
 
 	// Existence and conflict checks
 	if acquired := cs.VolumeLocks.TryAcquire(requestName); !acquired {
@@ -314,30 +333,12 @@ func (cs *ControllerServer) CreateVolume(
 	}
 	defer cs.VolumeLocks.Release(requestName)
 
-	var (
-		cr         *util.Credentials
-		volOptions *store.VolumeOptions
-		err        error
-	)
-
-	if _, hasClusterIDs := req.GetParameters()[util.ClusterIDsKey]; hasClusterIDs {
-		// Topology-aware path: resolve clusterID first, then filter per-cluster credentials.
-		volOptions, cr, err = store.NewVolumeOptionsWithSecrets(ctx, requestName, cs.ClusterName, cs.SetMetadata, req, secret)
-	} else {
-		// Standard path: credentials created upfront.
-		cr, err = util.NewAdminCredentials(secret)
-		if err != nil {
-			log.ErrorLog(ctx, "failed to retrieve admin credentials: %v", err)
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		volOptions, err = store.NewVolumeOptions(ctx, requestName, cs.ClusterName, cs.SetMetadata, req, cr)
-	}
+	volOptions, err := store.NewVolumeOptions(ctx, requestName, cs.ClusterName, req, cr)
 	if err != nil {
 		log.ErrorLog(ctx, "validation and extraction of volume options failed: %v", err)
 
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	defer cr.DeleteCredentials()
 	defer volOptions.Destroy()
 
 	if req.GetCapacityRange() != nil {
@@ -350,6 +351,17 @@ func (cs *ControllerServer) CreateVolume(
 	}
 	if parentVol != nil {
 		defer parentVol.Destroy()
+		if err = util.ValidateRestoreClusterMatch(volOptions.ClusterID, parentVol.ClusterID); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+	if sID != nil {
+		var vi util.CSIIdentifier
+		if decErr := vi.DecomposeCSIID(sID.SnapshotID); decErr == nil {
+			if err = util.ValidateRestoreClusterMatch(volOptions.ClusterID, vi.ClusterID); err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
 	}
 
 	err = checkValidCreateVolumeRequest(volOptions, parentVol, pvID, sID, req)
@@ -364,7 +376,7 @@ func (cs *ControllerServer) CreateVolume(
 		// unset pvID as we dont have real subvolume for the parent volumeID as its a backing snapshot
 		pvID = nil
 		parentVol, _, sID, err = store.NewSnapshotOptionsFromID(ctx, parentVol.BackingSnapshotID, cr,
-			req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+			req.GetSecrets(), cs.ClusterName)
 		if err != nil {
 			if errors.Is(err, cerrors.ErrSnapNotFound) {
 				return nil, status.Error(codes.NotFound, err.Error())
@@ -374,7 +386,7 @@ func (cs *ControllerServer) CreateVolume(
 		}
 	}
 
-	vID, err := store.CheckVolExists(ctx, volOptions, parentVol, pvID, sID, cr, cs.ClusterName, cs.SetMetadata)
+	vID, err := store.CheckVolExists(ctx, volOptions, parentVol, pvID, sID, cr, cs.ClusterName)
 	if err != nil {
 		if cerrors.IsCloneRetryError(err) {
 			return nil, status.Error(codes.Aborted, err.Error())
@@ -388,7 +400,7 @@ func (cs *ControllerServer) CreateVolume(
 	metadata := k8s.GetVolumeMetadata(req.GetParameters())
 	if vID != nil {
 		volClient := core.NewSubVolume(volOptions.GetConnection(), &volOptions.SubVolume,
-			volOptions.ClusterID, cs.ClusterName, cs.SetMetadata)
+			volOptions.ClusterID, cs.ClusterName)
 		if (sID != nil || pvID != nil) && !volOptions.BackingSnapshot {
 			err = volClient.ExpandVolume(ctx, volOptions.Size)
 			if err != nil {
@@ -416,6 +428,16 @@ func (cs *ControllerServer) CreateVolume(
 			err = volClient.SetAllMetadata(metadata)
 			if err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
+			}
+		}
+
+		// apply MutableParameters (e.g. MDS pinning) from a
+		// VolumeAttributesClass, if any were requested. The subvolume already
+		// existed before this request, so it must not be purged on failure.
+		if len(req.GetMutableParameters()) != 0 {
+			if err = applyMutableParameters(ctx, volClient, vID.FsSubvolName,
+				req.GetMutableParameters()); err != nil {
+				return nil, err
 			}
 		}
 
@@ -451,7 +473,7 @@ func (cs *ControllerServer) CreateVolume(
 	}
 
 	volClient := core.NewSubVolume(volOptions.GetConnection(),
-		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName, cs.SetMetadata)
+		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName)
 	if !volOptions.BackingSnapshot {
 		// Get root path for the created subvolume.
 		// Note that root path for snapshot-backed volumes has been already set when
@@ -493,15 +515,31 @@ func (cs *ControllerServer) CreateVolume(
 	log.DebugLog(ctx, "cephfs: successfully created backing volume named %s for request name %s",
 		vID.FsSubvolName, requestName)
 
+	// apply MutableParameters (e.g. MDS pinning) from a VolumeAttributesClass,
+	// if any were requested. On failure the freshly created subvolume must be
+	// purged to avoid leaving an orphaned subvolume behind (the deferred
+	// UndoVolReservation only cleans up the reservation/OMAP entry).
+	if len(req.GetMutableParameters()) != 0 {
+		if err = applyMutableParameters(ctx, volClient, vID.FsSubvolName,
+			req.GetMutableParameters()); err != nil {
+			if purgeErr := volClient.PurgeVolume(ctx, true); purgeErr != nil {
+				log.ErrorLog(ctx, "failed to purge subvolume %s after applying mutable "+
+					"parameters failed: %v", vID.FsSubvolName, purgeErr)
+			}
+
+			return nil, err
+		}
+	}
+
 	return buildCreateVolumeResponse(req, volOptions, vID), nil
 }
 
 // DeleteVolume deletes the volume in backend and its reservation.
-func (cs *ControllerServer) DeleteVolume(
+func (cs *cephfsControllerServer) DeleteVolume(
 	ctx context.Context,
 	req *csi.DeleteVolumeRequest,
 ) (*csi.DeleteVolumeResponse, error) {
-	if err := cs.validateDeleteVolumeRequest(); err != nil {
+	if err := cs.validateDeleteVolumeRequest(req); err != nil {
 		log.ErrorLog(ctx, "DeleteVolumeRequest validation failed: %v", err)
 
 		return nil, err
@@ -528,7 +566,7 @@ func (cs *ControllerServer) DeleteVolume(
 
 	// Find the volume using the provided VolumeID
 	volOptions, vID, err := store.NewVolumeOptionsFromVolID(ctx, string(volID), nil, secrets,
-		cs.ClusterName, cs.SetMetadata)
+		cs.ClusterName)
 	if err != nil {
 		// if error is ErrPoolNotFound, the pool is already deleted we dont
 		// need to worry about deleting subvolume or omap data, return success
@@ -545,6 +583,13 @@ func (cs *ControllerServer) DeleteVolume(
 		}
 
 		log.ErrorLog(ctx, "Error returned from newVolumeOptionsFromVolID: %v", err)
+
+		if errors.Is(err, cerrors.ErrInvalidVolID) {
+			// likely a static provisioned volume with a volume handle that
+			// was never encoded by ceph-csi; retrying will never succeed,
+			// so return a terminal error instead of codes.Internal.
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 
 		// All errors other than ErrVolumeNotFound should return an error back to the caller
 		if !errors.Is(err, cerrors.ErrVolumeNotFound) {
@@ -596,7 +641,7 @@ func (cs *ControllerServer) DeleteVolume(
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-func (cs *ControllerServer) cleanUpBackingVolume(
+func (cs *cephfsControllerServer) cleanUpBackingVolume(
 	ctx context.Context,
 	volOptions *store.VolumeOptions,
 	volID *store.VolumeIdentifier,
@@ -618,7 +663,7 @@ func (cs *ControllerServer) cleanUpBackingVolume(
 		// Regular volumes need to be purged.
 
 		volClient := core.NewSubVolume(volOptions.GetConnection(),
-			&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName, cs.SetMetadata)
+			&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName)
 		if err := volClient.PurgeVolume(ctx, false); err != nil {
 			log.ErrorLog(ctx, "failed to delete volume %s: %v", volID, err)
 			if errors.Is(err, cerrors.ErrVolumeHasSnapshots) {
@@ -651,7 +696,7 @@ func (cs *ControllerServer) cleanUpBackingVolume(
 	}
 
 	snapParentVolOptions, _, snapID, err := store.NewSnapshotOptionsFromID(ctx,
-		volOptions.BackingSnapshotID, cr, secrets, cs.ClusterName, cs.SetMetadata)
+		volOptions.BackingSnapshotID, cr, secrets, cs.ClusterName)
 	if err != nil {
 		absorbErrs := []error{
 			util.ErrPoolNotFound,
@@ -674,7 +719,7 @@ func (cs *ControllerServer) cleanUpBackingVolume(
 		}
 	} else {
 		snapClient := core.NewSnapshot(snapParentVolOptions.GetConnection(), snapID.FsSnapshotName,
-			volOptions.ClusterID, cs.ClusterName, cs.SetMetadata, &snapParentVolOptions.SubVolume)
+			volOptions.ClusterID, cs.ClusterName, &snapParentVolOptions.SubVolume)
 
 		err = deleteSnapshotAndUndoReservation(ctx, snapClient, snapParentVolOptions, snapID, cr)
 		if err != nil {
@@ -687,7 +732,7 @@ func (cs *ControllerServer) cleanUpBackingVolume(
 
 // ValidateVolumeCapabilities checks whether the volume capabilities requested
 // are supported.
-func (cs *ControllerServer) ValidateVolumeCapabilities(
+func (cs *cephfsControllerServer) ValidateVolumeCapabilities(
 	ctx context.Context,
 	req *csi.ValidateVolumeCapabilitiesRequest,
 ) (*csi.ValidateVolumeCapabilitiesResponse, error) {
@@ -706,7 +751,7 @@ func (cs *ControllerServer) ValidateVolumeCapabilities(
 }
 
 // ControllerExpandVolume expands CephFS Volumes on demand based on resizer request.
-func (cs *ControllerServer) ControllerExpandVolume(
+func (cs *cephfsControllerServer) ControllerExpandVolume(
 	ctx context.Context,
 	req *csi.ControllerExpandVolumeRequest,
 ) (*csi.ControllerExpandVolumeResponse, error) {
@@ -718,18 +763,6 @@ func (cs *ControllerServer) ControllerExpandVolume(
 
 	volID := req.GetVolumeId()
 	secret := req.GetSecrets()
-	resolvedSecret, secretErr := cs.resolveControllerExpandSecrets(ctx, volID, secret)
-	if secretErr != nil {
-		if len(secret) == 0 {
-			log.ErrorLog(ctx, "failed to resolve controller expand secrets for volume %s: %v", volID, secretErr)
-
-			return nil, status.Error(codes.Internal, secretErr.Error())
-		}
-		log.WarningLog(ctx, "continuing expand for volume %s with request secrets after controller secret lookup failed: %v",
-			volID, secretErr)
-	} else {
-		secret = resolvedSecret
-	}
 
 	// lock out parallel delete operations
 	if acquired := cs.VolumeLocks.TryAcquire(volID); !acquired {
@@ -748,7 +781,7 @@ func (cs *ControllerServer) ControllerExpandVolume(
 	defer cs.OperationLocks.ReleaseExpandLock(volID)
 
 	volOptions, volIdentifier, err := store.NewVolumeOptionsFromVolID(ctx, volID, nil, secret,
-		cs.ClusterName, cs.SetMetadata)
+		cs.ClusterName)
 	if err != nil {
 		log.ErrorLog(ctx, "validation and extraction of volume options failed: %v", err)
 
@@ -763,7 +796,7 @@ func (cs *ControllerServer) ControllerExpandVolume(
 	RoundOffSize := util.RoundOffCephFSVolSize(req.GetCapacityRange().GetRequiredBytes())
 
 	volClient := core.NewSubVolume(volOptions.GetConnection(),
-		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName, cs.SetMetadata)
+		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName)
 	if err = volClient.ResizeVolume(ctx, RoundOffSize); err != nil {
 		log.ErrorLog(ctx, "failed to expand volume %s: %v", fsutil.VolumeID(volIdentifier.FsSubvolName), err)
 
@@ -776,48 +809,11 @@ func (cs *ControllerServer) ControllerExpandVolume(
 	}, nil
 }
 
-func (cs *ControllerServer) resolveControllerExpandSecrets(
-	ctx context.Context,
-	volID string,
-	secrets map[string]string,
-) (map[string]string, error) {
-	var vi util.CSIIdentifier
-	if err := vi.DecomposeCSIID(volID); err != nil {
-		return secrets, nil
-	}
-
-	pv, err := k8s.GetPersistentVolumeByVolumeHandle(volID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch persistentvolume for volume %q: %w", volID, err)
-	}
-	if pv.Spec.CSI == nil {
-		return secrets, nil
-	}
-
-	ref, isV1, err := util.GetControllerExpandSecretRefForCluster(pv.Spec.CSI.VolumeAttributes, vi.ClusterID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve controller-expand secret for cluster %q: %w", vi.ClusterID, err)
-	}
-	if !isV1 || ref == nil {
-		return secrets, nil
-	}
-
-	controllerSecrets, err := k8s.GetSecret(ref.Name, ref.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get controller-expand secret %q/%q for cluster %q: %w",
-			ref.Namespace, ref.Name, vi.ClusterID, err)
-	}
-
-	log.DebugLog(ctx, "using controller-expand secret %s/%s for cluster %s", ref.Namespace, ref.Name, vi.ClusterID)
-
-	return mergeSecrets(secrets, controllerSecrets), nil
-}
-
 // CreateSnapshot creates the snapshot in backend and stores metadata
 // in store
 //
 //nolint:gocyclo,cyclop // golangci-lint did not catch this earlier, needs to get fixed late
-func (cs *ControllerServer) CreateSnapshot(
+func (cs *cephfsControllerServer) CreateSnapshot(
 	ctx context.Context,
 	req *csi.CreateSnapshotRequest,
 ) (*csi.CreateSnapshotResponse, error) {
@@ -830,7 +826,7 @@ func (cs *ControllerServer) CreateSnapshot(
 	}
 	defer cr.DeleteCredentials()
 
-	clusterData, err := store.GetClusterInformation(req.GetParameters(), nil)
+	clusterData, _, err := store.GetClusterInformation(req.GetParameters(), nil)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -855,7 +851,7 @@ func (cs *ControllerServer) CreateSnapshot(
 
 	// Find the volume using the provided VolumeID
 	parentVolOptions, vid, err := store.NewVolumeOptionsFromVolID(ctx,
-		sourceVolID, nil, req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+		sourceVolID, nil, req.GetSecrets(), cs.ClusterName)
 	if err != nil {
 		if errors.Is(err, util.ErrPoolNotFound) {
 			log.WarningLog(ctx, "failed to get backend volume for %s: %v", sourceVolID, err)
@@ -896,13 +892,13 @@ func (cs *ControllerServer) CreateSnapshot(
 	}
 	defer cs.VolumeLocks.Release(sourceVolID)
 	snapName := req.GetName()
-	sid, err := store.CheckSnapExists(ctx, parentVolOptions, cephfsSnap, cs.ClusterName, cs.SetMetadata, cr)
+	sid, err := store.CheckSnapExists(ctx, parentVolOptions, cephfsSnap, cs.ClusterName, cr)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	volClient := core.NewSubVolume(parentVolOptions.GetConnection(), &parentVolOptions.SubVolume,
-		parentVolOptions.ClusterID, cs.ClusterName, cs.SetMetadata)
+		parentVolOptions.ClusterID, cs.ClusterName)
 	info, err := volClient.GetSubVolumeInfo(ctx)
 	if err != nil {
 		if sid != nil {
@@ -922,7 +918,7 @@ func (cs *ControllerServer) CreateSnapshot(
 		// subvolume snapshot as metadata in case snapshot already exist
 		if len(metadata) != 0 {
 			snapClient := core.NewSnapshot(parentVolOptions.GetConnection(), sid.FsSnapshotName,
-				parentVolOptions.ClusterID, cs.ClusterName, cs.SetMetadata, &parentVolOptions.SubVolume)
+				parentVolOptions.ClusterID, cs.ClusterName, &parentVolOptions.SubVolume)
 			err = snapClient.SetAllSnapshotMetadata(metadata)
 			if err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
@@ -978,7 +974,7 @@ func (cs *ControllerServer) CreateSnapshot(
 	}, nil
 }
 
-func (cs *ControllerServer) doSnapshot(
+func (cs *cephfsControllerServer) doSnapshot(
 	ctx context.Context,
 	volOpt *store.VolumeOptions,
 	snapshotName string,
@@ -987,7 +983,7 @@ func (cs *ControllerServer) doSnapshot(
 	snapID := fsutil.VolumeID(snapshotName)
 	snap := core.SnapshotInfo{}
 	snapClient := core.NewSnapshot(volOpt.GetConnection(), snapshotName,
-		volOpt.ClusterID, cs.ClusterName, cs.SetMetadata, &volOpt.SubVolume)
+		volOpt.ClusterID, cs.ClusterName, &volOpt.SubVolume)
 	err := snapClient.CreateSnapshot(ctx)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to create snapshot %s %v", snapID, err)
@@ -1022,7 +1018,7 @@ func (cs *ControllerServer) doSnapshot(
 	return snap, err
 }
 
-func (cs *ControllerServer) validateSnapshotReq(ctx context.Context, req *csi.CreateSnapshotRequest) error {
+func (cs *cephfsControllerServer) validateSnapshotReq(ctx context.Context, req *csi.CreateSnapshotRequest) error {
 	if err := cs.Driver.ValidateControllerServiceRequest(
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT); err != nil {
 		log.ErrorLog(ctx, "invalid create snapshot req: %v", protosanitizer.StripSecrets(req))
@@ -1034,8 +1030,8 @@ func (cs *ControllerServer) validateSnapshotReq(ctx context.Context, req *csi.Cr
 	if req.GetName() == "" {
 		return status.Error(codes.NotFound, "snapshot Name cannot be empty")
 	}
-	if req.GetSourceVolumeId() == "" {
-		return status.Error(codes.NotFound, "source Volume ID cannot be empty")
+	if err := util.ValidateVolumeID(req.GetSourceVolumeId(), true); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	return nil
@@ -1043,7 +1039,7 @@ func (cs *ControllerServer) validateSnapshotReq(ctx context.Context, req *csi.Cr
 
 // DeleteSnapshot deletes the snapshot in backend and removes the
 // snapshot metadata from store.
-func (cs *ControllerServer) DeleteSnapshot(
+func (cs *cephfsControllerServer) DeleteSnapshot(
 	ctx context.Context,
 	req *csi.DeleteSnapshotRequest,
 ) (*csi.DeleteSnapshotResponse, error) {
@@ -1080,46 +1076,9 @@ func (cs *ControllerServer) DeleteSnapshot(
 	defer cs.OperationLocks.ReleaseDeleteLock(snapshotID)
 
 	volOpt, snapInfo, sid, err := store.NewSnapshotOptionsFromID(ctx, snapshotID, cr,
-		req.GetSecrets(), cs.ClusterName, cs.SetMetadata)
+		req.GetSecrets(), cs.ClusterName)
 	if err != nil {
-		switch {
-		case errors.Is(err, util.ErrPoolNotFound):
-			// if error is ErrPoolNotFound, the pool is already deleted we dont
-			// need to worry about deleting snapshot or omap data, return success
-			log.WarningLog(ctx, "failed to get backend snapshot for %s: %v", snapshotID, err)
-
-			return &csi.DeleteSnapshotResponse{}, nil
-		case errors.Is(err, util.ErrKeyNotFound):
-			// if error is ErrKeyNotFound, then a previous attempt at deletion was complete
-			// or partially complete (snap and snapOMap are garbage collected already), hence return
-			// success as deletion is complete
-			return &csi.DeleteSnapshotResponse{}, nil
-		case errors.Is(err, cerrors.ErrSnapNotFound):
-			err = store.UndoSnapReservation(ctx, volOpt, *sid, sid.RequestName, cr)
-			if err != nil {
-				log.ErrorLog(ctx, "failed to remove reservation for snapname (%s) with backing snap (%s) (%s)",
-					sid.RequestName, sid.FsSnapshotName, err)
-
-				return nil, status.Error(codes.Internal, err.Error())
-			}
-
-			return &csi.DeleteSnapshotResponse{}, nil
-		case errors.Is(err, cerrors.ErrVolumeNotFound):
-			// if the error is ErrVolumeNotFound, the subvolume is already deleted
-			// from backend, Hence undo the omap entries and return success
-			log.ErrorLog(ctx, "Volume not present")
-			err = store.UndoSnapReservation(ctx, volOpt, *sid, sid.RequestName, cr)
-			if err != nil {
-				log.ErrorLog(ctx, "failed to remove reservation for snapname (%s) with backing snap (%s) (%s)",
-					sid.RequestName, sid.FsSnapshotName, err)
-
-				return nil, status.Error(codes.Internal, err.Error())
-			}
-
-			return &csi.DeleteSnapshotResponse{}, nil
-		default:
-			return nil, status.Error(codes.Internal, err.Error())
-		}
+		return handleSnapshotOptionsError(ctx, err, snapshotID, volOpt, sid, cr)
 	}
 	defer volOpt.Destroy()
 
@@ -1147,7 +1106,7 @@ func (cs *ControllerServer) DeleteSnapshot(
 
 	if needsDelete {
 		snapClient := core.NewSnapshot(volOpt.GetConnection(), sid.FsSnapshotName,
-			volOpt.ClusterID, cs.ClusterName, cs.SetMetadata, &volOpt.SubVolume)
+			volOpt.ClusterID, cs.ClusterName, &volOpt.SubVolume)
 		err = deleteSnapshotAndUndoReservation(
 			ctx,
 			snapClient,
@@ -1161,6 +1120,63 @@ func (cs *ControllerServer) DeleteSnapshot(
 	}
 
 	return &csi.DeleteSnapshotResponse{}, nil
+}
+
+// handleSnapshotOptionsError translates an error returned by
+// store.NewSnapshotOptionsFromID() into a DeleteSnapshot result. Errors
+// showing that the snapshot, its subvolume or its pool is already gone are
+// reported as a successful deletion, undoing the reservation where needed.
+func handleSnapshotOptionsError(
+	ctx context.Context,
+	err error,
+	snapshotID string,
+	volOpt *store.VolumeOptions,
+	sid *store.SnapshotIdentifier,
+	cr *util.Credentials,
+) (*csi.DeleteSnapshotResponse, error) {
+	switch {
+	case errors.Is(err, util.ErrPoolNotFound):
+		// if error is ErrPoolNotFound, the pool is already deleted we dont
+		// need to worry about deleting snapshot or omap data, return success
+		log.WarningLog(ctx, "failed to get backend snapshot for %s: %v", snapshotID, err)
+
+		return &csi.DeleteSnapshotResponse{}, nil
+	case errors.Is(err, util.ErrKeyNotFound):
+		// if error is ErrKeyNotFound, then a previous attempt at deletion was complete
+		// or partially complete (snap and snapOMap are garbage collected already), hence return
+		// success as deletion is complete
+		return &csi.DeleteSnapshotResponse{}, nil
+	case errors.Is(err, cerrors.ErrSnapNotFound):
+		err = store.UndoSnapReservation(ctx, volOpt, *sid, sid.RequestName, cr)
+		if err != nil {
+			log.ErrorLog(ctx, "failed to remove reservation for snapname (%s) with backing snap (%s) (%s)",
+				sid.RequestName, sid.FsSnapshotName, err)
+
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+
+		return &csi.DeleteSnapshotResponse{}, nil
+	case errors.Is(err, cerrors.ErrInvalidVolID):
+		// likely a static provisioned snapshot with a snapshot handle
+		// that was never encoded by ceph-csi; retrying will never
+		// succeed, so return a terminal error instead of codes.Internal.
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, cerrors.ErrVolumeNotFound):
+		// if the error is ErrVolumeNotFound, the subvolume is already deleted
+		// from backend, Hence undo the omap entries and return success
+		log.ErrorLog(ctx, "Volume not present")
+		err = store.UndoSnapReservation(ctx, volOpt, *sid, sid.RequestName, cr)
+		if err != nil {
+			log.ErrorLog(ctx, "failed to remove reservation for snapname (%s) with backing snap (%s) (%s)",
+				sid.RequestName, sid.FsSnapshotName, err)
+
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+
+		return &csi.DeleteSnapshotResponse{}, nil
+	default:
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 }
 
 func deleteSnapshotAndUndoReservation(
@@ -1187,20 +1203,80 @@ func deleteSnapshotAndUndoReservation(
 }
 
 // ControllerPublishVolume implements the CSI ControllerPublishVolume RPC.
-// This function is a no-op for CephFS CSI driver since only
-// ControllerUnPublishVolume is used for fencing nodes and removing
-// node related metadata but still needs to be implemented to
-// satisfy the CSI spec.
-func (cs *ControllerServer) ControllerPublishVolume(
+// It reads the service account restriction metadata from the backing CephFS
+// subvolume and passes it to the node via publish context.
+func (cs *cephfsControllerServer) ControllerPublishVolume(
 	ctx context.Context,
 	req *csi.ControllerPublishVolumeRequest,
 ) (*csi.ControllerPublishVolumeResponse, error) {
-	return &csi.ControllerPublishVolumeResponse{}, nil
+	publishContext := map[string]string{}
+
+	// Read service account restriction from subvolume metadata, if set.
+	serviceAccount, err := cs.getServiceAccountRestriction(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if serviceAccount != "" {
+		publishContext[util.PublishContextServiceAccount] = serviceAccount
+	}
+
+	return &csi.ControllerPublishVolumeResponse{
+		PublishContext: publishContext,
+	}, nil
+}
+
+// getServiceAccountRestriction reads the service account restriction metadata
+// from the CephFS subvolume backing the volume. Returns empty string if no
+// restriction is set.
+func (cs *cephfsControllerServer) getServiceAccountRestriction(
+	ctx context.Context,
+	req *csi.ControllerPublishVolumeRequest,
+) (string, error) {
+	volumeID := req.GetVolumeId()
+	secrets, skip, err := util.GetControllerPublishSecrets(ctx, req.GetSecrets(), volumeID, util.CephFsType)
+	if skip {
+		return "", nil
+	}
+	if err != nil {
+		return "", status.Error(codes.Internal, err.Error())
+	}
+
+	volOptions, _, err := store.NewVolumeOptionsFromVolID(ctx, volumeID, nil, secrets, cs.ClusterName)
+	if err != nil {
+		return "", status.Errorf(codes.Internal,
+			"failed to find volume %q for service account check: %v", volumeID, err)
+	}
+	defer volOptions.Destroy()
+
+	handler, err := cs.getSubvolumeMetadataHandler(ctx, volOptions, secrets)
+	if err != nil {
+		return "", status.Errorf(codes.Internal,
+			"failed to get metadata handler for volume %s: %v", volumeID, err)
+	}
+
+	metadata, err := handler.listMetadataFunc()
+	if err != nil {
+		if errors.Is(err, core.ErrSubVolMetadataNotSupported) {
+			return "", nil
+		}
+
+		return "", status.Errorf(codes.Internal,
+			"failed to list metadata for volume %s: %v", volumeID, err)
+	}
+
+	serviceAccount, exists := metadata[core.ServiceAccountKey]
+	if !exists || serviceAccount == "" {
+		return "", nil
+	}
+
+	log.DebugLog(ctx, "volume %s has service account restriction: %q", volumeID, serviceAccount)
+
+	return serviceAccount, nil
 }
 
 // ControllerUnpublishVolume implements the CSI ControllerUnpublishVolume RPC.
 // This function is responsible for fencing a node when a volume is unpublished.
-func (cs *ControllerServer) ControllerUnpublishVolume(
+func (cs *cephfsControllerServer) ControllerUnpublishVolume(
 	ctx context.Context,
 	req *csi.ControllerUnpublishVolumeRequest,
 ) (*csi.ControllerUnpublishVolumeResponse, error) {
@@ -1211,35 +1287,34 @@ func (cs *ControllerServer) ControllerUnpublishVolume(
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "Volume ID cannot be empty")
+	volumeId := req.GetVolumeId()
+	if err := util.ValidateVolumeID(volumeId, true); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	volumeId := req.GetVolumeId()
 	if acquired := cs.VolumeLocks.TryAcquire(volumeId); !acquired {
 		return nil, status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, volumeId)
 	}
 	defer cs.VolumeLocks.Release(volumeId)
 
-	secrets := req.GetSecrets()
-	if secrets == nil {
-		secretName, secretNamespace, err := util.GetControllerPublishSecretRef(volumeId, util.CephFsType)
-		if err != nil {
-			log.WarningLog(ctx, "controller publish secret not found: %v", err)
+	secrets, skip, err := util.GetControllerPublishSecrets(ctx, req.GetSecrets(), volumeId, util.CephFsType)
+	if skip {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
 
-			// If the secret is not found, return success to not break for older PVs
-			// without controller-publish secrets.
+	volOptions, _, err := store.NewVolumeOptionsFromVolID(ctx, volumeId, nil, secrets, cs.ClusterName)
+	if err != nil {
+		if errors.Is(err, cerrors.ErrVolumeNotFound) ||
+			errors.Is(err, util.ErrKeyNotFound) ||
+			errors.Is(err, util.ErrPoolNotFound) {
+			log.WarningLog(ctx, "volume %s no longer exists, skipping unpublish: %v", volumeId, err)
+
 			return &csi.ControllerUnpublishVolumeResponse{}, nil
 		}
 
-		secrets, err = k8s.GetSecret(secretName, secretNamespace)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get controller publish secret from k8s: %w", err)
-		}
-	}
-
-	volOptions, _, err := store.NewVolumeOptionsFromVolID(ctx, volumeId, nil, secrets, cs.ClusterName, cs.SetMetadata)
-	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to generate volume from volume ID %s: %v", volumeId, err)
 	}
 	defer volOptions.Destroy()
@@ -1259,7 +1334,7 @@ func (cs *ControllerServer) ControllerUnpublishVolume(
 
 // getSubvolumeMetadataHandler returns the appropriate metadata handler based on whether
 // the volume is a backing snapshot or a regular subvolume.
-func (cs *ControllerServer) getSubvolumeMetadataHandler(
+func (cs *cephfsControllerServer) getSubvolumeMetadataHandler(
 	ctx context.Context,
 	volOptions *store.VolumeOptions,
 	secrets map[string]string,
@@ -1273,14 +1348,14 @@ func (cs *ControllerServer) getSubvolumeMetadataHandler(
 
 	if volOptions.BackingSnapshot {
 		sVolOpts, _, sid, err := store.NewSnapshotOptionsFromID(
-			ctx, volOptions.BackingSnapshotID, cr, secrets, cs.ClusterName, cs.SetMetadata,
+			ctx, volOptions.BackingSnapshotID, cr, secrets, cs.ClusterName,
 		)
 		if err != nil {
 			return nil, err
 		}
 		defer sVolOpts.Destroy()
 		snapClient := core.NewSnapshot(
-			conn, sid.FsSnapshotName, sVolOpts.ClusterID, cs.ClusterName, cs.SetMetadata, &sVolOpts.SubVolume,
+			conn, sid.FsSnapshotName, sVolOpts.ClusterID, cs.ClusterName, &sVolOpts.SubVolume,
 		)
 
 		return &subvolumeMetadataHandler{
@@ -1291,7 +1366,7 @@ func (cs *ControllerServer) getSubvolumeMetadataHandler(
 	}
 
 	subvolumeClient := core.NewSubVolume(
-		conn, &volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName, cs.SetMetadata,
+		conn, &volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName,
 	)
 
 	return &subvolumeMetadataHandler{
@@ -1309,17 +1384,13 @@ func (cs *ControllerServer) getSubvolumeMetadataHandler(
 //   - volOptions: The volume options for the CephFS subvolume.
 //
 // Behavior:
-//   - If the '--setmetadata' flag is set to false in CSI driver configuration, does nothing.
 //   - Removes the user ID mapping metadata for the specified nodeId from the subvolume.
-func (cs *ControllerServer) removeUserIdMapping(
+func (cs *cephfsControllerServer) removeUserIdMapping(
 	ctx context.Context,
 	volumeId, nodeId string,
 	secrets map[string]string,
 	volOptions *store.VolumeOptions,
 ) error {
-	if !cs.SetMetadata {
-		return nil
-	}
 	if nodeId == "" {
 		return errors.New("nodeId cannot be empty")
 	}
@@ -1364,7 +1435,7 @@ func (cs *ControllerServer) removeUserIdMapping(
 //   - Handles missing or empty metadata gracefully and logs appropriate warnings.
 //
 // Returns an error if any step in the fencing process fails.
-func (cs *ControllerServer) fenceNode(
+func (cs *cephfsControllerServer) fenceNode(
 	ctx context.Context,
 	volumeId, nodeId string,
 	secrets map[string]string,
@@ -1455,4 +1526,216 @@ func (cs *ControllerServer) fenceNode(
 	}
 
 	return nil
+}
+
+const (
+	// paramMDSPinExport is the VolumeAttributesClass mutable parameter key for
+	// pinning the subvolume to a specific MDS rank (e.g. "2").
+	paramMDSPinExport = "mds-pin-export"
+	// paramMDSPinDistributed is the VolumeAttributesClass mutable parameter
+	// key for distributed ephemeral pinning ("1" to enable, "0" to disable).
+	paramMDSPinDistributed = "mds-pin-distributed"
+	// paramMDSPinRandom is the VolumeAttributesClass mutable parameter key for
+	// random ephemeral pinning, a float in the range 0.0–1.0 (e.g. "0.5").
+	paramMDSPinRandom = "mds-pin-random"
+)
+
+// mdsPinParamToType maps a VolumeAttributesClass MDS pin parameter key to the
+// CephFS pin type it represents, as per:
+// https://docs.ceph.com/en/latest/cephfs/multimds/#cephfs-pinning
+var mdsPinParamToType = map[string]string{
+	paramMDSPinExport:      "export",
+	paramMDSPinDistributed: "distributed",
+	paramMDSPinRandom:      "random",
+}
+
+// mdsPinParams is the ordered list of MDS pin parameter keys recognized on a
+// VolumeAttributesClass. The order is only relevant for deterministic error
+// messages.
+var mdsPinParams = []string{paramMDSPinExport, paramMDSPinDistributed, paramMDSPinRandom}
+
+// validateMDSPinParameters inspects the MDS pin parameters in params and
+// returns the CephFS pin type and setting to apply.
+//
+// The three pin parameters (mds-pin-export, mds-pin-distributed,
+// mds-pin-random) are mutually exclusive: at most one may be set. Any parameter
+// key that is not a recognized MDS pin parameter is rejected, as recommended by
+// the CSI spec for unsupported mutable parameters. It returns:
+//   - ("", "", nil)               when no MDS pin parameter is present
+//   - (pinType, pinSetting, nil)  when exactly one is present with a valid value
+//   - ("", "", err)               when an unknown parameter is present, more
+//     than one is present, or the value is invalid for the given pin type
+func validateMDSPinParameters(params map[string]string) (string, string, error) {
+	var (
+		selected string
+		setting  string
+	)
+
+	for key := range params {
+		if _, ok := mdsPinParamToType[key]; !ok {
+			return "", "", fmt.Errorf("unsupported mutable parameter %q", key)
+		}
+	}
+
+	for _, key := range mdsPinParams {
+		value, ok := params[key]
+		if !ok {
+			continue
+		}
+		if selected != "" {
+			return "", "", fmt.Errorf("%q and %q are mutually exclusive: only one may be set",
+				selected, key)
+		}
+		selected = key
+		setting = value
+	}
+
+	if selected == "" {
+		return "", "", nil
+	}
+
+	if err := validateMDSPinSetting(selected, setting); err != nil {
+		return "", "", err
+	}
+
+	return mdsPinParamToType[selected], setting, nil
+}
+
+// validateMDSPinSetting validates that setting is a valid value for the given
+// MDS pin parameter key.
+func validateMDSPinSetting(key, setting string) error {
+	switch key {
+	case paramMDSPinExport:
+		// MDS rank: a non-negative integer, or "-1" to unset the pin.
+		rank, err := strconv.Atoi(setting)
+		if err != nil || rank < -1 {
+			return fmt.Errorf("invalid %q value %q: must be an MDS rank integer >= -1",
+				key, setting)
+		}
+	case paramMDSPinDistributed:
+		// Distributed ephemeral pinning is a boolean-like "1"/"0".
+		if setting != "0" && setting != "1" {
+			return fmt.Errorf("invalid %q value %q: must be \"0\" or \"1\"", key, setting)
+		}
+	case paramMDSPinRandom:
+		// Random ephemeral pinning is a float in the range 0.0–1.0.
+		ratio, err := strconv.ParseFloat(setting, 64)
+		if err != nil || ratio < 0.0 || ratio > 1.0 {
+			return fmt.Errorf("invalid %q value %q: must be a float in the range 0.0-1.0",
+				key, setting)
+		}
+	}
+
+	return nil
+}
+
+// applyMutableParameters applies the mutable VolumeAttributesClass parameters
+// to an already resolved subvolume. It performs no locking and does not resolve
+// the volume; the caller is expected to have taken the required locks and to
+// provide a ready-to-use SubVolumeClient. This lets both CreateVolume and
+// ControllerModifyVolume share the same logic without duplicating locking or
+// volume resolution steps.
+//
+// Currently supported parameters (mutually exclusive, at most one may be set):
+//   - mds-pin-export:      pin to a specific MDS rank (e.g. "2")
+//   - mds-pin-distributed: distributed ephemeral pinning ("1" or "0")
+//   - mds-pin-random:      random ephemeral pinning, a float 0.0–1.0
+//
+// Similar To:
+//
+//	ceph fs subvolume pin <vol_name> <sub_name> <pin_type> <pin_setting>
+func applyMutableParameters(
+	ctx context.Context,
+	volClient core.SubVolumeClient,
+	volID string,
+	mutableParams map[string]string,
+) error {
+	pinType, pinSetting, err := validateMDSPinParameters(mutableParams)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	if pinType != "" {
+		if err = volClient.PinVolume(ctx, pinType, pinSetting); err != nil {
+			log.ErrorLog(ctx, "failed to pin subvolume %s: %v", volID, err)
+
+			return status.Error(codes.Internal, err.Error())
+		}
+		log.DebugLog(ctx, "cephfs: subvolume %s pinned with type=%s setting=%s",
+			volID, pinType, pinSetting)
+	}
+
+	return nil
+}
+
+// ControllerModifyVolume modifies mutable attributes of a CephFS subvolume
+// based on parameters from a VolumeAttributesClass. It acquires the required
+// locks, resolves the volume and delegates the actual work to
+// applyMutableParameters.
+func (cs *cephfsControllerServer) ControllerModifyVolume(
+	ctx context.Context,
+	req *csi.ControllerModifyVolumeRequest,
+) (*csi.ControllerModifyVolumeResponse, error) {
+	if err := cs.Driver.ValidateControllerServiceRequest(
+		csi.ControllerServiceCapability_RPC_MODIFY_VOLUME); err != nil {
+		log.ErrorLog(ctx, "invalid modify volume req: %v", protosanitizer.StripSecrets(req))
+
+		return nil, err
+	}
+
+	volID := req.GetVolumeId()
+	if err := util.ValidateVolumeID(volID, true); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
+	mutableParams := req.GetMutableParameters()
+	if len(mutableParams) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "mutable parameters cannot be empty")
+	}
+
+	// lock out parallel operations against the same volume ID
+	if acquired := cs.VolumeLocks.TryAcquire(volID); !acquired {
+		log.ErrorLog(ctx, util.VolumeOperationAlreadyExistsFmt, volID)
+
+		return nil, status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, volID)
+	}
+	defer cs.VolumeLocks.Release(volID)
+
+	if err := cs.OperationLocks.GetModifyLock(volID); err != nil {
+		log.ErrorLog(ctx, err.Error())
+
+		return nil, status.Error(codes.Aborted, err.Error())
+	}
+	defer cs.OperationLocks.ReleaseModifyLock(volID)
+
+	// resolve volume options — FsName, SubvolumeGroup and VolID are populated
+	// automatically from the cluster config, no extra input required.
+	volOptions, _, err := store.NewVolumeOptionsFromVolID(ctx, volID, nil, req.GetSecrets(),
+		cs.ClusterName)
+	if err != nil {
+		log.ErrorLog(ctx, "validation and extraction of volume options failed: %v", err)
+
+		// the volume backing the given ID could not be found.
+		if errors.Is(err, cerrors.ErrVolumeNotFound) || errors.Is(err, util.ErrKeyNotFound) ||
+			errors.Is(err, util.ErrPoolNotFound) {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+
+		if errors.Is(err, cerrors.ErrInvalidVolID) {
+			// likely a static provisioned volume
+			// InvalidArgument indicates that the CO has specified capabilities not supported by the volume
+			return nil, status.Errorf(codes.InvalidArgument, "volume ID %s does not support modify", volID)
+		}
+
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	defer volOptions.Destroy()
+
+	volClient := core.NewSubVolume(volOptions.GetConnection(),
+		&volOptions.SubVolume, volOptions.ClusterID, cs.ClusterName)
+	if err = applyMutableParameters(ctx, volClient, volID, mutableParams); err != nil {
+		return nil, err
+	}
+
+	return &csi.ControllerModifyVolumeResponse{}, nil
 }

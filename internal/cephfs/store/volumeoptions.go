@@ -63,8 +63,7 @@ type VolumeOptions struct {
 	TopologyPools        *[]util.TopologyConstrainedPool
 	TopologyRequirement  *csi.TopologyRequirement
 	Topology             map[string]string
-	// ProvisionerSecretRef holds the resolved provisioner secret reference from
-	// the v1 SC format entry. Empty for legacy single-clusterID deployments.
+	AccessibleTopologies []map[string]string
 	ProvisionerSecretRef corev1.SecretReference
 	FscID                int64
 
@@ -191,76 +190,64 @@ func extractMounter(dest *string, options map[string]string) error {
 func GetClusterInformation(
 	options map[string]string,
 	topologyReq *csi.TopologyRequirement,
-) (*cephcsi.ClusterInfo, error) {
-	var matchedTopology map[string]string
+) (*cephcsi.ClusterInfo, *util.SelectedClusterInfo, error) {
+	if util.HasTopologyIDParameter(options) {
+		if err := util.ValidateTopologyCreateRequirements(options, topologyReq); err != nil {
+			return nil, nil, err
+		}
+		selected, err := util.SelectClusterByTopology(
+			util.CsiConfigFile, options[util.TopologyIDKey], util.DriverKindCephFS, topologyReq)
+		if err != nil {
+			return nil, nil, err
+		}
+		clusterData := &cephcsi.ClusterInfo{
+			ClusterID: selected.Cluster.ClusterID,
+			Monitors:  selected.Cluster.Monitors,
+		}
+		clusterData.CephFS = selected.Cluster.CephFS
+
+		return clusterData, selected, nil
+	}
 
 	clusterID, ok := options["clusterID"]
-	if !ok || clusterID == "" {
-		ci, isV1, err := util.GetClusterInfoByTopologyV1(options, topologyReq)
-		if err != nil {
-			return nil, err
-		}
-		if isV1 {
-			monitors, mErr := util.Mons(util.CsiConfigFile, ci.ClusterID)
-			if mErr != nil {
-				return nil, fmt.Errorf("failed to fetch monitor list using clusterID (%s): %w", ci.ClusterID, mErr)
-			}
-			ci.Monitors = strings.Split(monitors, ",")
-			if ci.CephFS.RadosNamespace == "" {
-				ci.CephFS.RadosNamespace, mErr = util.GetCephFSRadosNamespace(util.CsiConfigFile, ci.ClusterID)
-				if mErr != nil {
-					return nil, fmt.Errorf("failed to fetch rados namespace using clusterID (%s): %w", ci.ClusterID, mErr)
-				}
-			}
-			if ci.CephFS.SubvolumeGroup == "" {
-				ci.CephFS.SubvolumeGroup, mErr = util.CephFSSubvolumeGroup(util.CsiConfigFile, ci.ClusterID)
-				if mErr != nil {
-					return nil, fmt.Errorf("failed to fetch subvolumegroup using clusterID (%s): %w", ci.ClusterID, mErr)
-				}
-			}
+	if !ok {
+		err := errors.New("clusterID or topologyID must be set")
 
-			return ci, nil
-		}
+		return nil, nil, err
+	}
 
-		// Fallback: try topology-based cluster selection.
-		// GetClusterIDAndTopologyByTopology returns the topology labels directly
-		// from the matched config entry, which is correct even when the same
-		// clusterID appears multiple times with different topology labels.
-		clusterID, matchedTopology, err = util.GetClusterIDAndTopologyByTopology(options, util.CsiConfigFile, topologyReq)
-		if err != nil {
-			return nil, errors.New("clusterID must be set or clusterIDs with topology requirements must be provided")
-		}
+	if err := validateNonEmptyField(clusterID, "clusterID"); err != nil {
+		return nil, nil, err
 	}
 
 	monitors, err := util.Mons(util.CsiConfigFile, clusterID)
 	if err != nil {
 		err = fmt.Errorf("failed to fetch monitor list using clusterID (%s): %w", clusterID, err)
 
-		return nil, err
+		return nil, nil, err
 	}
 
 	radosNamespace, err := util.GetCephFSRadosNamespace(util.CsiConfigFile, clusterID)
 	if err != nil {
 		err = fmt.Errorf("failed to fetch rados namespace using clusterID (%s): %w", clusterID, err)
 
-		return nil, err
+		return nil, nil, err
 	}
 
 	subvolumeGroup, err := util.CephFSSubvolumeGroup(util.CsiConfigFile, clusterID)
 	if err != nil {
 		err = fmt.Errorf("failed to fetch subvolumegroup using clusterID (%s): %w", clusterID, err)
 
-		return nil, err
+		return nil, nil, err
 	}
 	clusterData := &cephcsi.ClusterInfo{
-		ClusterID:            clusterID,
-		Monitors:             strings.Split(monitors, ","),
-		TopologyDomainLabels: matchedTopology,
+		ClusterID: clusterID,
+		Monitors:  strings.Split(monitors, ","),
 	}
 	clusterData.CephFS.SubvolumeGroup = subvolumeGroup
 	clusterData.CephFS.RadosNamespace = radosNamespace
 
-	return clusterData, nil
+	return clusterData, nil, nil
 }
 
 // GetConnection returns the cluster connection.
@@ -281,7 +268,7 @@ func fmtBackingSnapshotOptionMismatch(optName, expected, actual string) error {
 // - fsName must be set.
 func getVolumeOptions(vo map[string]string, topologyReq *csi.TopologyRequirement) (*VolumeOptions, error) {
 	opts := VolumeOptions{}
-	clusterData, err := GetClusterInformation(vo, topologyReq)
+	clusterData, selected, err := GetClusterInformation(vo, topologyReq)
 	if err != nil {
 		return nil, err
 	}
@@ -290,16 +277,24 @@ func getVolumeOptions(vo map[string]string, topologyReq *csi.TopologyRequirement
 	opts.Monitors = strings.Join(clusterData.Monitors, ",")
 	opts.SubvolumeGroup = clusterData.CephFS.SubvolumeGroup
 	opts.RadosNamespace = clusterData.CephFS.RadosNamespace
-	opts.Topology = clusterData.TopologyDomainLabels
-	opts.ProvisionerSecretRef = clusterData.CephFS.ProvisionerSecretRef
-
-	if clusterData.CephFS.FsName != "" {
-		opts.FsName = clusterData.CephFS.FsName
-	} else if err = extractOption(&opts.FsName, "fsName", vo); err != nil {
-		return nil, err
+	if selected != nil {
+		opts.AccessibleTopologies = selected.AccessibleTopologies
+		if len(selected.AccessibleTopologies) > 0 {
+			opts.Topology = selected.AccessibleTopologies[0]
+		}
+		if ref := util.ProvisionerSecretRefFromCluster(&selected.Cluster, util.DriverKindCephFS); ref != nil {
+			opts.ProvisionerSecretRef = *ref
+		}
+		if cfgPool := util.PoolFromClusterConfig(&selected.Cluster, util.DriverKindCephFS); cfgPool != "" {
+			vo["pool"] = cfgPool
+		}
+		if fsName := util.FsNameFromClusterConfig(&selected.Cluster); fsName != "" {
+			vo["fsName"] = fsName
+		}
 	}
-	if clusterData.CephFS.Pool != "" {
-		opts.Pool = clusterData.CephFS.Pool
+
+	if err = extractOption(&opts.FsName, "fsName", vo); err != nil {
+		return nil, err
 	}
 
 	return &opts, nil
@@ -311,7 +306,6 @@ func NewVolumeOptions(
 	ctx context.Context,
 	requestName,
 	clusterName string,
-	setMetadata bool,
 	req *csi.CreateVolumeRequest,
 	cr *util.Credentials,
 ) (*VolumeOptions, error) {
@@ -327,13 +321,27 @@ func NewVolumeOptions(
 		return nil, err
 	}
 
+	provisionerSecrets := req.GetSecrets()
+	if len(provisionerSecrets) == 0 {
+		provisionerSecrets, err = util.ProvisionerSecretsForCluster(
+			nil, opts.ClusterID, util.DriverKindCephFS)
+		if err != nil {
+			return nil, err
+		}
+		if cr != nil {
+			cr.DeleteCredentials()
+		}
+		cr, err = util.NewAdminCredentials(provisionerSecrets)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	opts.Owner = k8s.GetOwner(volOptions)
 	opts.BackingSnapshot = IsShallowVolumeSupported(req)
 
-	if opts.Pool == "" {
-		if err = extractOptionalOption(&opts.Pool, "pool", volOptions); err != nil {
-			return nil, err
-		}
+	if err = extractOptionalOption(&opts.Pool, "pool", volOptions); err != nil {
+		return nil, err
 	}
 
 	if err = extractMounter(&opts.Mounter, volOptions); err != nil {
@@ -356,7 +364,7 @@ func NewVolumeOptions(
 		return nil, err
 	}
 
-	if err = opts.InitKMS(ctx, volOptions, req.GetSecrets()); err != nil {
+	if err = opts.InitKMS(ctx, volOptions, provisionerSecrets); err != nil {
 		return nil, fmt.Errorf("failed to init KMS: %w", err)
 	}
 
@@ -406,60 +414,13 @@ func NewVolumeOptions(
 
 		opts.BackingSnapshotID = req.GetVolumeContentSource().GetSnapshot().GetSnapshotId()
 
-		err = opts.populateVolumeOptionsFromBackingSnapshot(ctx, cr, req.GetSecrets(), clusterName, setMetadata)
+		err = opts.populateVolumeOptionsFromBackingSnapshot(ctx, cr, req.GetSecrets(), clusterName)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	return opts, nil
-}
-
-// NewVolumeOptionsWithSecrets is like NewVolumeOptions but accepts raw secrets
-// instead of pre-built Credentials. It resolves the clusterID first, then
-// resolves per-cluster credentials from the request secret or a per-cluster
-// provisioner secret reference and returns the resulting Credentials alongside
-// VolumeOptions.
-// Use this instead of NewVolumeOptions when topology-aware cluster selection
-// is needed (i.e. StorageClass uses clusterIDs instead of clusterID).
-func NewVolumeOptionsWithSecrets(
-	ctx context.Context,
-	requestName,
-	clusterName string,
-	setMetadata bool,
-	req *csi.CreateVolumeRequest,
-	secrets map[string]string,
-) (*VolumeOptions, *util.Credentials, error) {
-	volOptions := req.GetParameters()
-
-	opts, err := getVolumeOptions(volOptions, req.GetAccessibilityRequirements())
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var cr *util.Credentials
-	if opts.ProvisionerSecretRef.Name != "" {
-		clusterSecrets, sErr := k8s.GetSecret(opts.ProvisionerSecretRef.Name, opts.ProvisionerSecretRef.Namespace)
-		if sErr != nil {
-			return nil, nil, fmt.Errorf(
-				"failed to get provisioner secret %q/%q for cluster %q: %w",
-				opts.ProvisionerSecretRef.Namespace, opts.ProvisionerSecretRef.Name, opts.ClusterID, sErr)
-		}
-		cr, err = util.NewAdminCredentials(clusterSecrets)
-	} else {
-		cr, err = util.NewAdminCredentials(util.FilterSecretsForCluster(secrets, opts.ClusterID))
-	}
-	if err != nil {
-		return nil, nil, err
-	}
-
-	volOpts, err := NewVolumeOptions(ctx, requestName, clusterName, setMetadata, req, cr)
-	if err != nil {
-		cr.DeleteCredentials()
-		return nil, nil, err
-	}
-
-	return volOpts, cr, nil
 }
 
 // IsShallowVolumeSupported returns true only for ReadOnly volume requests
@@ -471,9 +432,9 @@ func IsShallowVolumeSupported(req *csi.CreateVolumeRequest) bool {
 }
 
 func IsVolumeCreateRO(caps []*csi.VolumeCapability) bool {
-	for _, cap := range caps {
-		if cap.GetAccessMode() != nil {
-			switch cap.GetAccessMode().GetMode() { //nolint:exhaustive // only check what we want
+	for _, capability := range caps {
+		if capability.GetAccessMode() != nil {
+			switch capability.GetAccessMode().GetMode() { //nolint:exhaustive // only check what we want
 			case csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
 				csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY:
 				return true
@@ -493,7 +454,6 @@ func NewVolumeOptionsFromVolID(
 	volID string,
 	volOpt, secrets map[string]string,
 	clusterName string,
-	setMetadata bool,
 ) (*VolumeOptions, *VolumeIdentifier, error) {
 	var (
 		vi         util.CSIIdentifier
@@ -526,7 +486,7 @@ func NewVolumeOptionsFromVolID(
 		return nil, nil, fmt.Errorf("failed to fetch rados namespace using clusterID (%s): %w", vi.ClusterID, err)
 	}
 
-	cr, err := util.NewAdminCredentials(util.FilterSecretsForCluster(secrets, vi.ClusterID))
+	cr, err := util.NewAdminCredentials(secrets)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -605,9 +565,9 @@ func NewVolumeOptionsFromVolID(
 	volOptions.SubVolume.VolID = vid.FsSubvolName
 
 	if volOptions.BackingSnapshot {
-		err = volOptions.populateVolumeOptionsFromBackingSnapshot(ctx, cr, secrets, clusterName, setMetadata)
+		err = volOptions.populateVolumeOptionsFromBackingSnapshot(ctx, cr, secrets, clusterName)
 	} else {
-		err = volOptions.populateVolumeOptionsFromSubvolume(ctx, clusterName, setMetadata)
+		err = volOptions.populateVolumeOptionsFromSubvolume(ctx, clusterName)
 	}
 
 	if volOpt == nil && imageAttributes.KmsID != "" && volOptions.Encryption == nil {
@@ -623,9 +583,8 @@ func NewVolumeOptionsFromVolID(
 func (vo *VolumeOptions) populateVolumeOptionsFromSubvolume(
 	ctx context.Context,
 	clusterName string,
-	setMetadata bool,
 ) error {
-	vol := core.NewSubVolume(vo.conn, &vo.SubVolume, vo.ClusterID, clusterName, setMetadata)
+	vol := core.NewSubVolume(vo.conn, &vo.SubVolume, vo.ClusterID, clusterName)
 
 	var info *core.Subvolume
 	info, err := vol.GetSubVolumeInfo(ctx)
@@ -647,7 +606,6 @@ func (vo *VolumeOptions) populateVolumeOptionsFromBackingSnapshot(
 	cr *util.Credentials,
 	secrets map[string]string,
 	clusterName string,
-	setMetadata bool,
 ) error {
 	// As of CephFS snapshot v2 API, snapshots may be found in two locations:
 	//
@@ -670,7 +628,7 @@ func (vo *VolumeOptions) populateVolumeOptionsFromBackingSnapshot(
 	}
 
 	parentBackingSnapVolOpts, _, snapID, err := NewSnapshotOptionsFromID(ctx,
-		vo.BackingSnapshotID, cr, secrets, clusterName, setMetadata)
+		vo.BackingSnapshotID, cr, secrets, clusterName)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve backing snapshot %s: %w", vo.BackingSnapshotID, err)
 	}
@@ -792,7 +750,7 @@ func NewVolumeOptionsFromMonitorList(
 		opts.BackingSnapshot = true
 	}
 
-	cr, err := util.NewAdminCredentials(util.FilterSecretsForCluster(secrets, opts.ClusterID))
+	cr, err := util.NewAdminCredentials(secrets)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -837,7 +795,7 @@ func NewVolumeOptionsFromStaticVolume(
 	// store NOT of static boolean
 	opts.ProvisionVolume = !staticVol
 
-	clusterData, err := GetClusterInformation(options, nil)
+	clusterData, _, err := GetClusterInformation(options, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -882,7 +840,7 @@ func NewVolumeOptionsFromStaticVolume(
 		opts.BackingSnapshot = true
 	}
 
-	cr, err := util.NewAdminCredentials(util.FilterSecretsForCluster(secrets, opts.ClusterID))
+	cr, err := util.NewAdminCredentials(secrets)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -904,7 +862,6 @@ func NewSnapshotOptionsFromID(
 	cr *util.Credentials,
 	secrets map[string]string,
 	clusterName string,
-	setMetadata bool,
 ) (*VolumeOptions, *core.SnapshotInfo, *SnapshotIdentifier, error) {
 	var (
 		vi         util.CSIIdentifier
@@ -983,7 +940,7 @@ func NewSnapshotOptionsFromID(
 
 	volOptions.SubVolume.VolID = sid.FsSubvolName
 	volOptions.Owner = imageAttributes.Owner
-	vol := core.NewSubVolume(volOptions.conn, &volOptions.SubVolume, volOptions.ClusterID, clusterName, setMetadata)
+	vol := core.NewSubVolume(volOptions.conn, &volOptions.SubVolume, volOptions.ClusterID, clusterName)
 
 	if imageAttributes.KmsID != "" && volOptions.Encryption == nil {
 		err = volOptions.ConfigureEncryption(ctx, imageAttributes.KmsID, secrets)
@@ -1000,7 +957,7 @@ func NewSnapshotOptionsFromID(
 	volOptions.Size = subvolInfo.BytesQuota
 	volOptions.RootPath = subvolInfo.Path
 	snap := core.NewSnapshot(volOptions.conn, sid.FsSnapshotName,
-		volOptions.ClusterID, clusterName, setMetadata, &volOptions.SubVolume)
+		volOptions.ClusterID, clusterName, &volOptions.SubVolume)
 	info, err := snap.GetSnapshotInfo(ctx)
 	if err != nil {
 		return &volOptions, nil, &sid, err

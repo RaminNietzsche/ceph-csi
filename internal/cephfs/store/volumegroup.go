@@ -45,7 +45,7 @@ func NewVolumeGroupOptions(
 	)
 
 	volOptions := req.GetParameters()
-	opts.VolumeOptions, err = getVolumeOptions(volOptions, nil)
+	opts.VolumeOptions, err = getVolumeOptions(volOptions)
 	if err != nil {
 		return nil, err
 	}

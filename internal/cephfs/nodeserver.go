@@ -23,10 +23,12 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/pkg/xattr"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -39,14 +41,12 @@ import (
 	hc "github.com/ceph/ceph-csi/internal/health-checker"
 	"github.com/ceph/ceph-csi/internal/util"
 	"github.com/ceph/ceph-csi/internal/util/fscrypt"
-	"github.com/ceph/ceph-csi/internal/util/k8s"
 	iolock "github.com/ceph/ceph-csi/internal/util/lock"
 	"github.com/ceph/ceph-csi/internal/util/log"
 )
 
-// NodeServer struct of ceph CSI driver with supported methods of CSI
-// node server spec.
-type NodeServer struct {
+// cephfsNodeServer implements the CSI node server for the CephFS driver.
+type cephfsNodeServer struct {
 	*csicommon.DefaultNodeServer
 	// A map storing all volumes with ongoing operations so that additional operations
 	// for that same volume (as defined by VolumeID) return an Aborted error
@@ -54,9 +54,17 @@ type NodeServer struct {
 	kernelMountOptions string
 	fuseMountOptions   string
 	healthChecker      hc.Manager
+}
 
-	// set metadata on volume
-	setMetadata bool
+// Assert required implementation of CSI interfaces.
+var _ csi.NodeServer = &cephfsNodeServer{}
+
+func refreshRStats(targetPath string) error {
+	// Reading ceph.dir.rbytes forces the kernel CephFS client to refresh its
+	// cached recursive statistics.
+	_, err := xattr.Get(targetPath, "ceph.dir.rbytes")
+
+	return err
 }
 
 func getCredentialsForVolume(
@@ -87,65 +95,13 @@ func getCredentialsForVolume(
 	return cr, nil
 }
 
-func mergeSecrets(base, override map[string]string) map[string]string {
-	if len(base) == 0 && len(override) == 0 {
-		return nil
-	}
-
-	merged := make(map[string]string, len(base)+len(override))
-	for k, v := range base {
-		merged[k] = v
-	}
-	for k, v := range override {
-		merged[k] = v
-	}
-
-	return merged
-}
-
-func resolveNodeStageSecretsForCluster(
-	volID fsutil.VolumeID,
-	volContext,
-	volSecrets map[string]string,
-) (map[string]string, error) {
-	if len(volContext) == 0 {
-		return volSecrets, nil
-	}
-
-	var vi util.CSIIdentifier
-	if err := vi.DecomposeCSIID(string(volID)); err != nil {
-		return volSecrets, nil
-	}
-
-	ref, isV1, err := util.GetNodeStageSecretRefForCluster(volContext, vi.ClusterID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve node-stage secret for cluster %q: %w", vi.ClusterID, err)
-	}
-	if !isV1 || ref == nil {
-		return volSecrets, nil
-	}
-
-	nodeSecrets, err := k8s.GetSecret(ref.Name, ref.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get node-stage secret %q/%q for cluster %q: %w",
-			ref.Namespace, ref.Name, vi.ClusterID, err)
-	}
-
-	return mergeSecrets(volSecrets, nodeSecrets), nil
-}
-
-func (ns *NodeServer) getVolumeOptions(
+func (ns *cephfsNodeServer) getVolumeOptions(
 	ctx context.Context,
 	volID fsutil.VolumeID,
 	volContext,
 	volSecrets map[string]string,
 ) (*store.VolumeOptions, error) {
-	resolvedSecrets, err := resolveNodeStageSecretsForCluster(volID, volContext, volSecrets)
-	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	volOptions, _, err := store.NewVolumeOptionsFromVolID(ctx, string(volID), volContext, resolvedSecrets, "", false)
+	volOptions, _, err := store.NewVolumeOptionsFromVolID(ctx, string(volID), volContext, volSecrets, "")
 	if err != nil {
 		if !errors.Is(err, cerrors.ErrInvalidVolID) {
 			return nil, status.Error(codes.Internal, err.Error())
@@ -191,15 +147,34 @@ func maybeUnlockFileEncryption(
 		return nil
 	}
 
-	// Define Mutex Lock variables
+	// Extract the ObjectUUID from the volume ID to use as the RADOS lock name.
+	// Using the full ID would exceed Ceph's default osd_max_attr_name_len i.e. 100bytes.
+	// Ceph also prefixes "lock." (5 bytes) internally to every lock name.
 	volIDStr := string(volID)
-	lockName := volIDStr + "-mutexLock"
+	var csiID util.CSIIdentifier
+	if err := csiID.DecomposeCSIID(volIDStr); err != nil {
+		log.ErrorLog(ctx, "failed to decompose volume ID %s: %v", volID, err)
+
+		return err
+	}
+	objectUUID := csiID.ObjectUUID
+	// 5(lock.) + 36(uuid) + 10(suffix) = 51 bytes < 100 bytes limit.
+	lockName := objectUUID + "-mutexLock"
 	lockDesc := "Lock for " + volIDStr
 	lockDuration := 150 * time.Second
 	// Generate a consistent lock cookie for the client using hostname and process ID
 	lockCookie := generateLockCookie()
 
 	log.DebugLog(ctx, "Creating lock for the following volume ID %s", volID)
+
+	releaseLegacyLock, err := acquireLegacyEncryptionLock(ctx, volOptions, objectUUID,
+		lockName, lockCookie, lockDesc, lockDuration)
+	if err != nil {
+		log.ErrorLog(ctx, "failed to create the legacy lock for volume ID %s: %v", volID, err)
+
+		return err
+	}
+	defer releaseLegacyLock()
 
 	ioctx, err := volOptions.GetConnection().GetIoctx(volOptions.MetadataPool)
 	if err != nil {
@@ -209,7 +184,9 @@ func maybeUnlockFileEncryption(
 	}
 	defer ioctx.Destroy()
 
-	lock := iolock.NewLock(ioctx, volIDStr, lockName, lockCookie, lockDesc, lockDuration)
+	ioctx.SetNamespace(volOptions.RadosNamespace)
+
+	lock := iolock.NewLock(ioctx, objectUUID, lockName, lockCookie, lockDesc, lockDuration)
 	err = lock.LockExclusive(ctx)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to create lock for volume ID %s: %v", volID, err)
@@ -226,6 +203,57 @@ func maybeUnlockFileEncryption(
 	}
 
 	return nil
+}
+
+// acquireLegacyEncryptionLock takes the fscrypt lock in the default RADOS
+// namespace of the metadata pool, where releases before the lock moved to the
+// volume's RADOS namespace took it.
+//
+// The returned function releases the lock and must always be called.
+//
+// TODO: remove once upgrades from releases that lock in the default RADOS
+// namespace are no longer supported.
+func acquireLegacyEncryptionLock(
+	ctx context.Context,
+	volOptions *store.VolumeOptions,
+	objectUUID, lockName, lockCookie, lockDesc string,
+	lockDuration time.Duration,
+) (func(), error) {
+	noop := func() {}
+
+	// Skip when the volume has no RADOS namespace. In that case the caller
+	// already takes its lock in the default namespace of the pool, which is
+	// exactly where the legacy lock lives, and locking the same object twice
+	// with the same cookie fails with EEXIST.
+	if volOptions.RadosNamespace == "" {
+		return noop, nil
+	}
+
+	ioctx, err := volOptions.GetConnection().GetIoctx(volOptions.MetadataPool)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create ioctx in the default namespace of pool %q: %w",
+			volOptions.MetadataPool, err)
+	}
+
+	lock := iolock.NewLock(ioctx, objectUUID, lockName, lockCookie, lockDesc, lockDuration)
+	if err = lock.LockExclusive(ctx); err != nil {
+		ioctx.Destroy()
+
+		if errors.Is(err, iolock.ErrLockNotPermitted) {
+			log.DebugLog(ctx, "not allowed to lock in the default namespace of pool %q, "+
+				"skipping the legacy lock for object %s: %v",
+				volOptions.MetadataPool, objectUUID, err)
+
+			return noop, nil
+		}
+
+		return nil, err
+	}
+
+	return func() {
+		lock.Unlock(ctx)
+		ioctx.Destroy()
+	}, nil
 }
 
 // generateLockCookie generates a consistent lock cookie for the client.
@@ -259,7 +287,7 @@ func maybeInitializeFileEncryption(
 // NodeStageVolume mounts the volume to a staging path on the node.
 //
 //nolint:gocyclo,cyclop // TODO: reduce complexity
-func (ns *NodeServer) NodeStageVolume(
+func (ns *cephfsNodeServer) NodeStageVolume(
 	ctx context.Context,
 	req *csi.NodeStageVolumeRequest,
 ) (*csi.NodeStageVolumeResponse, error) {
@@ -294,6 +322,10 @@ func (ns *NodeServer) NodeStageVolume(
 			volOptions.ClusterID)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if volOptions.NetNamespaceFilePath != "" {
+			log.WarningLog(ctx, "netNamespaceFilePath is deprecated and will be removed in a future version. "+
+				"Please migrate to using host networking for CSI plugin pods.")
 		}
 	}
 
@@ -397,17 +429,17 @@ func (ns *NodeServer) NodeStageVolume(
 // setUserIdMapping sets the user ID mapping in the CephFS subvolume metadata.
 // The user ID is the ceph user used for mounting the subvolume.
 // If the volume is a snapshot-backed, the user ID mapping is set on the backing snapshot metadata.
-// If the '--setmetadata' flag is set to false in CSI driver configuration or if the volume is static it does nothing.
-func (ns *NodeServer) setUserIdMapping(
+// If the volume is static it does nothing.
+func (ns *cephfsNodeServer) setUserIdMapping(
 	ctx context.Context, secrets map[string]string,
 	volumeId string, volOptions *store.VolumeOptions,
 ) error {
-	if !ns.setMetadata || !volOptions.ProvisionVolume {
+	if !volOptions.ProvisionVolume {
 		return nil
 	}
 
 	conn := volOptions.GetConnection()
-	subvolumeClient := core.NewSubVolume(conn, &volOptions.SubVolume, volOptions.ClusterID, "", true)
+	subvolumeClient := core.NewSubVolume(conn, &volOptions.SubVolume, volOptions.ClusterID, "")
 	metadataKey := core.GetUserIDMappingKey(volumeId, ns.Driver.GetNodeID())
 	params := map[string]string{metadataKey: conn.Creds.ID}
 
@@ -418,12 +450,12 @@ func (ns *NodeServer) setUserIdMapping(
 		}
 		defer cr.DeleteCredentials()
 
-		volOpt, _, sid, err := store.NewSnapshotOptionsFromID(ctx, volOptions.BackingSnapshotID, cr, secrets, "", true)
+		volOpt, _, sid, err := store.NewSnapshotOptionsFromID(ctx, volOptions.BackingSnapshotID, cr, secrets, "")
 		if err != nil {
 			return err
 		}
 		defer volOpt.Destroy()
-		snapClient := core.NewSnapshot(conn, sid.FsSnapshotName, volOpt.ClusterID, "", true, &volOpt.SubVolume)
+		snapClient := core.NewSnapshot(conn, sid.FsSnapshotName, volOpt.ClusterID, "", &volOpt.SubVolume)
 		if err = snapClient.SetAllSnapshotMetadata(params); err != nil {
 			return fmt.Errorf("failed to set user ID mapping metadata %s for subvolume snapshot %s: %w",
 				metadataKey, sid.FsSnapshotName, err)
@@ -451,7 +483,7 @@ func (ns *NodeServer) setUserIdMapping(
 // We parse this to extract just the IP address portion (e.g., "10.244.0.1") and store in metadata.
 // If the '--enable-fencing' flag is set to false in CSI driver configuration or if the volume is static
 // this function does nothing.
-func (ns *NodeServer) setClientAddress(
+func (ns *cephfsNodeServer) setClientAddress(
 	ctx context.Context,
 	volumeId string,
 	secrets map[string]string,
@@ -484,12 +516,12 @@ func (ns *NodeServer) setClientAddress(
 		}
 		defer cr.DeleteCredentials()
 
-		volOpt, _, sid, err := store.NewSnapshotOptionsFromID(ctx, volOptions.BackingSnapshotID, cr, secrets, "", true)
+		volOpt, _, sid, err := store.NewSnapshotOptionsFromID(ctx, volOptions.BackingSnapshotID, cr, secrets, "")
 		if err != nil {
 			return err
 		}
 		defer volOpt.Destroy()
-		snapClient := core.NewSnapshot(conn, sid.FsSnapshotName, volOpt.ClusterID, "", true, &volOpt.SubVolume)
+		snapClient := core.NewSnapshot(conn, sid.FsSnapshotName, volOpt.ClusterID, "", &volOpt.SubVolume)
 		if err = snapClient.SetAllSnapshotMetadata(params); err != nil {
 			return fmt.Errorf("failed to set client address metadata %s for subvolume snapshot %s/%s: %w",
 				metadataKey, sid.FsSubvolName, sid.FsSnapshotName, err)
@@ -501,7 +533,7 @@ func (ns *NodeServer) setClientAddress(
 		return nil
 	}
 
-	subvolumeClient := core.NewSubVolume(conn, &volOptions.SubVolume, volOptions.ClusterID, "", true)
+	subvolumeClient := core.NewSubVolume(conn, &volOptions.SubVolume, volOptions.ClusterID, "")
 	err = subvolumeClient.SetAllMetadata(params)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to set client address for subvolume %s: %v", volOptions.SubVolume.VolID, err)
@@ -517,7 +549,7 @@ func (ns *NodeServer) setClientAddress(
 // This checker can be shared between multiple containers.
 //
 // TODO: start a FileChecker for read-writable volumes that have an app-data subdir.
-func (ns *NodeServer) startSharedHealthChecker(ctx context.Context, volumeID, dir string) {
+func (ns *cephfsNodeServer) startSharedHealthChecker(ctx context.Context, volumeID, dir string) {
 	// The StatChecker works for volumes that do not have a dedicated app-data
 	// subdirectory, or are read-only.
 	err := ns.healthChecker.StartSharedChecker(volumeID, dir, hc.StatCheckerType)
@@ -526,7 +558,7 @@ func (ns *NodeServer) startSharedHealthChecker(ctx context.Context, volumeID, di
 	}
 }
 
-func (ns *NodeServer) mount(
+func (ns *cephfsNodeServer) mount(
 	ctx context.Context,
 	mnt mounter.VolumeMounter,
 	volOptions *store.VolumeOptions,
@@ -670,13 +702,21 @@ func getBackingSnapshotRoot(
 
 // NodePublishVolume mounts the volume mounted to the staging path to the target
 // path.
-func (ns *NodeServer) NodePublishVolume(
+func (ns *cephfsNodeServer) NodePublishVolume(
 	ctx context.Context,
 	req *csi.NodePublishVolumeRequest,
 ) (*csi.NodePublishVolumeResponse, error) {
 	mountOptions := []string{"bind", "_netdev"}
 	if err := util.ValidateNodePublishVolumeRequest(req); err != nil {
 		return nil, err
+	}
+
+	// Validate that the pod's service account is allowed to mount this volume
+	if err := util.ValidateServiceAccountRestriction(ctx,
+		req.GetPublishContext()[util.PublishContextServiceAccount],
+		req.GetVolumeContext()[util.VolumeContextServiceAccountKey],
+		req.GetVolumeId()); err != nil {
+		return nil, status.Error(codes.PermissionDenied, err.Error())
 	}
 
 	stagingTargetPath := req.GetStagingTargetPath()
@@ -783,7 +823,7 @@ func (ns *NodeServer) NodePublishVolume(
 }
 
 // NodeUnpublishVolume unmounts the volume from the target path.
-func (ns *NodeServer) NodeUnpublishVolume(
+func (ns *cephfsNodeServer) NodeUnpublishVolume(
 	ctx context.Context,
 	req *csi.NodeUnpublishVolumeRequest,
 ) (*csi.NodeUnpublishVolumeResponse, error) {
@@ -848,7 +888,7 @@ func (ns *NodeServer) NodeUnpublishVolume(
 }
 
 // NodeUnstageVolume unstages the volume from the staging path.
-func (ns *NodeServer) NodeUnstageVolume(
+func (ns *cephfsNodeServer) NodeUnstageVolume(
 	ctx context.Context,
 	req *csi.NodeUnstageVolumeRequest,
 ) (*csi.NodeUnstageVolumeResponse, error) {
@@ -912,7 +952,7 @@ func (ns *NodeServer) NodeUnstageVolume(
 }
 
 // NodeGetCapabilities returns the supported capabilities of the node server.
-func (ns *NodeServer) NodeGetCapabilities(
+func (ns *cephfsNodeServer) NodeGetCapabilities(
 	ctx context.Context,
 	req *csi.NodeGetCapabilitiesRequest,
 ) (*csi.NodeGetCapabilitiesResponse, error) {
@@ -951,7 +991,7 @@ func (ns *NodeServer) NodeGetCapabilities(
 }
 
 // NodeGetVolumeStats returns volume stats.
-func (ns *NodeServer) NodeGetVolumeStats(
+func (ns *cephfsNodeServer) NodeGetVolumeStats(
 	ctx context.Context,
 	req *csi.NodeGetVolumeStatsRequest,
 ) (*csi.NodeGetVolumeStatsResponse, error) {
@@ -963,11 +1003,23 @@ func (ns *NodeServer) NodeGetVolumeStats(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// health check first, return without stats if unhealthy
-	healthy, msg := ns.healthChecker.IsHealthy(req.GetVolumeId(), targetPath)
+	volumeID := req.GetVolumeId()
+	if err := util.ValidateVolumeID(volumeID, true); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 
-	// If healthy and an error is returned, it means that the checker was not
-	// started. This could happen when the node-plugin was restarted and the
+	if acquired := ns.VolumeLocks.TryAcquire(targetPath); !acquired {
+		return nil, status.Errorf(codes.Aborted, util.TargetPathOperationAlreadyExistsFmt, targetPath)
+	}
+	defer ns.VolumeLocks.Release(targetPath)
+
+	// health check first, return without stats if unhealthy
+	healthy, msg := ns.healthChecker.IsHealthy(volumeID, targetPath)
+
+	// If healthy and an error is returned, it either means that the checker
+	// was not started or it is running but has not completed its
+	// first health-check cycle yet.
+	// This could happen when the node-plugin was restarted and the
 	// volume is already staged and published.
 	if healthy && msg != nil {
 		// Start a StatChecker for the mounted targetPath, this prevents
@@ -975,10 +1027,27 @@ func (ns *NodeServer) NodeGetVolumeStats(
 		// FileChecker is started with the stagingTargetPath, but we can't
 		// get the stagingPath from the request easily.
 		// TODO: resolve the stagingPath like rbd.getStagingPath() does
+		// NOTE: rbd.getStagingPath() uses os.Stat() internally which
+		// if called synchronously, could block indefinitely.
+
+		// Start the background checker but return
+		// immediately instead of calling os.Stat() on this goroutine.
+		// If the mount is unresponsive, os.Stat() would block,
+		// holding the VolumeLock (acquired above) and preventing all future
+		// calls for this path from reaching isHealthy().
+		// The background checker will do the stat(), the next periodic
+		// call will pick up the result (or detect the timeout).
 		err = ns.healthChecker.StartChecker(req.GetVolumeId(), targetPath, hc.StatCheckerType)
 		if err != nil {
 			log.WarningLog(ctx, "failed to start healthchecker: %v", err)
 		}
+
+		return &csi.NodeGetVolumeStatsResponse{
+			VolumeCondition: &csi.VolumeCondition{
+				Abnormal: false,
+				Message:  "health checker started, status not yet available",
+			},
+		}, nil
 	}
 
 	// !healthy indicates a problem with the volume
@@ -991,7 +1060,8 @@ func (ns *NodeServer) NodeGetVolumeStats(
 		}, nil
 	}
 
-	// warning: stat() may hang on an unhealthy volume
+	// warning: reaching here should mean that synchronous os.Stat()
+	// call is safe and will not indefinitely block/hang
 	stat, err := os.Stat(targetPath)
 	if err != nil {
 		if util.IsCorruptedMountError(err) {
@@ -1009,6 +1079,11 @@ func (ns *NodeServer) NodeGetVolumeStats(
 	}
 
 	if stat.Mode().IsDir() {
+		err = refreshRStats(targetPath)
+		if err != nil {
+			log.WarningLog(ctx, "failed to refresh CephFS rstats for %q: %v", targetPath, err)
+		}
+
 		return csicommon.FilesystemNodeGetVolumeStats(ctx, ns.Mounter, targetPath, false)
 	}
 
@@ -1017,7 +1092,7 @@ func (ns *NodeServer) NodeGetVolumeStats(
 
 // setMountOptions updates the kernel/fuse mount options from CSI config file if it exists.
 // If not, it falls back to returning the kernelMountOptions/fuseMountOptions from the command line.
-func (ns *NodeServer) setMountOptions(
+func (ns *cephfsNodeServer) setMountOptions(
 	mnt mounter.VolumeMounter,
 	volOptions *store.VolumeOptions,
 	volCap *csi.VolumeCapability,
@@ -1076,11 +1151,11 @@ func (ns *NodeServer) setMountOptions(
 		mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY {
 		switch mnt.(type) {
 		case *mounter.FuseMounter:
-			if !csicommon.MountOptionContains(strings.Split(volOptions.FuseMountOptions, ","), readOnly) {
+			if !slices.Contains(strings.Split(volOptions.FuseMountOptions, ","), readOnly) {
 				volOptions.FuseMountOptions = util.MountOptionsAdd(volOptions.FuseMountOptions, readOnly)
 			}
 		case mounter.KernelMounter:
-			if !csicommon.MountOptionContains(strings.Split(volOptions.KernelMountOptions, ","), readOnly) {
+			if !slices.Contains(strings.Split(volOptions.KernelMountOptions, ","), readOnly) {
 				volOptions.KernelMountOptions = util.MountOptionsAdd(volOptions.KernelMountOptions, readOnly)
 			}
 		}
