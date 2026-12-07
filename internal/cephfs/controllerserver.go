@@ -284,13 +284,14 @@ func buildCreateVolumeResponse(
 		ContentSource: req.GetVolumeContentSource(),
 		VolumeContext: volumeContext,
 	}
-	if volOptions.Topology != nil {
-		volume.AccessibleTopology = []*csi.Topology{
-			{
-				Segments: volOptions.Topology,
-			},
+	if len(volOptions.AccessibleTopologies) > 0 {
+		for _, zone := range volOptions.AccessibleTopologies {
+			volume.AccessibleTopology = append(volume.AccessibleTopology, &csi.Topology{Segments: zone})
 		}
+	} else if volOptions.Topology != nil {
+		volume.AccessibleTopology = []*csi.Topology{{Segments: volOptions.Topology}}
 	}
+	volume.VolumeContext["clusterID"] = volOptions.ClusterID
 
 	return &csi.CreateVolumeResponse{Volume: volume}
 }
@@ -308,17 +309,21 @@ func (cs *cephfsControllerServer) CreateVolume(
 		return nil, err
 	}
 
-	// Configuration
-	secret := req.GetSecrets()
 	requestName := req.GetName()
 
-	cr, err := util.NewAdminCredentials(secret)
-	if err != nil {
-		log.ErrorLog(ctx, "failed to retrieve admin credentials: %v", err)
+	var (
+		cr  *util.Credentials
+		err error
+	)
+	if len(req.GetSecrets()) > 0 {
+		cr, err = util.NewAdminCredentials(req.GetSecrets())
+		if err != nil {
+			log.ErrorLog(ctx, "failed to retrieve admin credentials: %v", err)
 
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		defer cr.DeleteCredentials()
 	}
-	defer cr.DeleteCredentials()
 
 	// Existence and conflict checks
 	if acquired := cs.VolumeLocks.TryAcquire(requestName); !acquired {
@@ -346,6 +351,17 @@ func (cs *cephfsControllerServer) CreateVolume(
 	}
 	if parentVol != nil {
 		defer parentVol.Destroy()
+		if err = util.ValidateRestoreClusterMatch(volOptions.ClusterID, parentVol.ClusterID); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+	if sID != nil {
+		var vi util.CSIIdentifier
+		if decErr := vi.DecomposeCSIID(sID.SnapshotID); decErr == nil {
+			if err = util.ValidateRestoreClusterMatch(volOptions.ClusterID, vi.ClusterID); err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
 	}
 
 	err = checkValidCreateVolumeRequest(volOptions, parentVol, pvID, sID, req)
@@ -810,7 +826,7 @@ func (cs *cephfsControllerServer) CreateSnapshot(
 	}
 	defer cr.DeleteCredentials()
 
-	clusterData, err := store.GetClusterInformation(req.GetParameters())
+	clusterData, _, err := store.GetClusterInformation(req.GetParameters(), nil)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}

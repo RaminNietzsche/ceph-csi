@@ -17,12 +17,53 @@ limitations under the License.
 package kubernetes
 
 import (
+	"encoding/json"
+	"fmt"
+
 	corev1 "k8s.io/api/core/v1"
 )
+
+// TopologyDomainLabelList unmarshals either a single topology map or a list of
+// alternatives from the CSI config JSON.
+type TopologyDomainLabelList []map[string]string
+
+// UnmarshalJSON accepts {"zone":"a"} or [{"zone":"a"},{"zone":"b"}].
+func (t *TopologyDomainLabelList) UnmarshalJSON(data []byte) error {
+	if len(data) == 0 || string(data) == "null" {
+		return nil
+	}
+	switch data[0] {
+	case '[':
+		var list []map[string]string
+		if err := json.Unmarshal(data, &list); err != nil {
+			return err
+		}
+		*t = list
+
+		return nil
+	case '{':
+		var single map[string]string
+		if err := json.Unmarshal(data, &single); err != nil {
+			return err
+		}
+		*t = []map[string]string{single}
+
+		return nil
+	default:
+		return fmt.Errorf("topologyDomainLabels: unexpected JSON %q", string(data))
+	}
+}
 
 type ClusterInfo struct {
 	// ClusterID is used for unique identification
 	ClusterID string `json:"clusterID"`
+	// TopologyID groups clusters that share topology-aware StorageClasses.
+	// +optional
+	TopologyID string `json:"topologyID,omitempty"`
+	// TopologyDomainLabels is a list of topology alternatives (OR) served by
+	// this cluster. Label keys omit the driver-specific topology prefix.
+	// +optional
+	TopologyDomainLabels TopologyDomainLabelList `json:"topologyDomainLabels,omitempty"`
 	// Monitors is monitor list for corresponding cluster ID
 	Monitors []string `json:"monitors"`
 	// CephFS contains CephFS specific options
@@ -53,6 +94,18 @@ type CephFS struct {
 	// ControllerPublishSecretRef contains the secret reference for controller
 	// publish operations.
 	ControllerPublishSecretRef corev1.SecretReference `json:"controllerPublishSecretRef"`
+	// ProvisionerSecretRef is used for provisioner-side operations on this cluster.
+	// +optional
+	ProvisionerSecretRef corev1.SecretReference `json:"provisionerSecretRef,omitempty"`
+	// NodeStageSecretRef is used for node-stage operations on this cluster.
+	// +optional
+	NodeStageSecretRef corev1.SecretReference `json:"nodeStageSecretRef,omitempty"`
+	// FsName overrides the StorageClass fsName for volumes in this cluster.
+	// +optional
+	FsName string `json:"fsName,omitempty"`
+	// Pool overrides the StorageClass pool for CephFS volumes in this cluster.
+	// +optional
+	Pool string `json:"pool,omitempty"`
 }
 type RBD struct {
 	// symlink filepath for the network namespace where we need to execute commands.
@@ -67,6 +120,18 @@ type RBD struct {
 	// NodePublishSecretRef contains the secret reference for node publish
 	// operations. Used for retrieving QoS metadata during NodePublishVolume.
 	NodePublishSecretRef corev1.SecretReference `json:"nodePublishSecretRef"`
+	// ProvisionerSecretRef is used for provisioner-side operations on this cluster.
+	// +optional
+	ProvisionerSecretRef corev1.SecretReference `json:"provisionerSecretRef,omitempty"`
+	// NodeStageSecretRef is used for node-stage operations on this cluster.
+	// +optional
+	NodeStageSecretRef corev1.SecretReference `json:"nodeStageSecretRef,omitempty"`
+	// Pool overrides the StorageClass pool when using topologyID.
+	// +optional
+	Pool string `json:"pool,omitempty"`
+	// DataPool overrides the StorageClass dataPool when using topologyID.
+	// +optional
+	DataPool string `json:"dataPool,omitempty"`
 }
 
 type NFS struct {

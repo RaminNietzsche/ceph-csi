@@ -1,0 +1,12 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: csi-cephfs-topology
+provisioner: cephfs.csi.ceph.com
+parameters:
+  topologyID: zones
+  fsName: cephfs
+  pool: cephfs_data
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer

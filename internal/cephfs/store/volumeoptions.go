@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	corev1 "k8s.io/api/core/v1"
 
 	cephcsi "github.com/ceph/ceph-csi/api/deploy/kubernetes"
 	"github.com/ceph/ceph-csi/internal/cephfs/core"
@@ -62,6 +63,8 @@ type VolumeOptions struct {
 	TopologyPools        *[]util.TopologyConstrainedPool
 	TopologyRequirement  *csi.TopologyRequirement
 	Topology             map[string]string
+	AccessibleTopologies []map[string]string
+	ProvisionerSecretRef corev1.SecretReference
 	FscID                int64
 
 	// Encryption provides access to optional VolumeEncryption functions
@@ -184,37 +187,58 @@ func extractMounter(dest *string, options map[string]string) error {
 	return nil
 }
 
-func GetClusterInformation(options map[string]string) (*cephcsi.ClusterInfo, error) {
+func GetClusterInformation(
+	options map[string]string,
+	topologyReq *csi.TopologyRequirement,
+) (*cephcsi.ClusterInfo, *util.SelectedClusterInfo, error) {
+	if util.HasTopologyIDParameter(options) {
+		if err := util.ValidateTopologyCreateRequirements(options, topologyReq); err != nil {
+			return nil, nil, err
+		}
+		selected, err := util.SelectClusterByTopology(
+			util.CsiConfigFile, options[util.TopologyIDKey], util.DriverKindCephFS, topologyReq)
+		if err != nil {
+			return nil, nil, err
+		}
+		clusterData := &cephcsi.ClusterInfo{
+			ClusterID: selected.Cluster.ClusterID,
+			Monitors:  selected.Cluster.Monitors,
+		}
+		clusterData.CephFS = selected.Cluster.CephFS
+
+		return clusterData, selected, nil
+	}
+
 	clusterID, ok := options["clusterID"]
 	if !ok {
-		err := errors.New("clusterID must be set")
+		err := errors.New("clusterID or topologyID must be set")
 
-		return nil, err
+		return nil, nil, err
 	}
 
 	if err := validateNonEmptyField(clusterID, "clusterID"); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	monitors, err := util.Mons(util.CsiConfigFile, clusterID)
 	if err != nil {
 		err = fmt.Errorf("failed to fetch monitor list using clusterID (%s): %w", clusterID, err)
 
-		return nil, err
+		return nil, nil, err
 	}
 
 	radosNamespace, err := util.GetCephFSRadosNamespace(util.CsiConfigFile, clusterID)
 	if err != nil {
 		err = fmt.Errorf("failed to fetch rados namespace using clusterID (%s): %w", clusterID, err)
 
-		return nil, err
+		return nil, nil, err
 	}
 
 	subvolumeGroup, err := util.CephFSSubvolumeGroup(util.CsiConfigFile, clusterID)
 	if err != nil {
 		err = fmt.Errorf("failed to fetch subvolumegroup using clusterID (%s): %w", clusterID, err)
 
-		return nil, err
+		return nil, nil, err
 	}
 	clusterData := &cephcsi.ClusterInfo{
 		ClusterID: clusterID,
@@ -223,7 +247,7 @@ func GetClusterInformation(options map[string]string) (*cephcsi.ClusterInfo, err
 	clusterData.CephFS.SubvolumeGroup = subvolumeGroup
 	clusterData.CephFS.RadosNamespace = radosNamespace
 
-	return clusterData, nil
+	return clusterData, nil, nil
 }
 
 // GetConnection returns the cluster connection.
@@ -242,9 +266,9 @@ func fmtBackingSnapshotOptionMismatch(optName, expected, actual string) error {
 // - clusterID must be set
 // - monitors must be set
 // - fsName must be set.
-func getVolumeOptions(vo map[string]string) (*VolumeOptions, error) {
+func getVolumeOptions(vo map[string]string, topologyReq *csi.TopologyRequirement) (*VolumeOptions, error) {
 	opts := VolumeOptions{}
-	clusterData, err := GetClusterInformation(vo)
+	clusterData, selected, err := GetClusterInformation(vo, topologyReq)
 	if err != nil {
 		return nil, err
 	}
@@ -253,6 +277,21 @@ func getVolumeOptions(vo map[string]string) (*VolumeOptions, error) {
 	opts.Monitors = strings.Join(clusterData.Monitors, ",")
 	opts.SubvolumeGroup = clusterData.CephFS.SubvolumeGroup
 	opts.RadosNamespace = clusterData.CephFS.RadosNamespace
+	if selected != nil {
+		opts.AccessibleTopologies = selected.AccessibleTopologies
+		if len(selected.AccessibleTopologies) > 0 {
+			opts.Topology = selected.AccessibleTopologies[0]
+		}
+		if ref := util.ProvisionerSecretRefFromCluster(&selected.Cluster, util.DriverKindCephFS); ref != nil {
+			opts.ProvisionerSecretRef = *ref
+		}
+		if cfgPool := util.PoolFromClusterConfig(&selected.Cluster, util.DriverKindCephFS); cfgPool != "" {
+			vo["pool"] = cfgPool
+		}
+		if fsName := util.FsNameFromClusterConfig(&selected.Cluster); fsName != "" {
+			vo["fsName"] = fsName
+		}
+	}
 
 	if err = extractOption(&opts.FsName, "fsName", vo); err != nil {
 		return nil, err
@@ -277,9 +316,25 @@ func NewVolumeOptions(
 	)
 
 	volOptions := req.GetParameters()
-	opts, err = getVolumeOptions(volOptions)
+	opts, err = getVolumeOptions(volOptions, req.GetAccessibilityRequirements())
 	if err != nil {
 		return nil, err
+	}
+
+	provisionerSecrets := req.GetSecrets()
+	if len(provisionerSecrets) == 0 {
+		provisionerSecrets, err = util.ProvisionerSecretsForCluster(
+			nil, opts.ClusterID, util.DriverKindCephFS)
+		if err != nil {
+			return nil, err
+		}
+		if cr != nil {
+			cr.DeleteCredentials()
+		}
+		cr, err = util.NewAdminCredentials(provisionerSecrets)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	opts.Owner = k8s.GetOwner(volOptions)
@@ -309,7 +364,7 @@ func NewVolumeOptions(
 		return nil, err
 	}
 
-	if err = opts.InitKMS(ctx, volOptions, req.GetSecrets()); err != nil {
+	if err = opts.InitKMS(ctx, volOptions, provisionerSecrets); err != nil {
 		return nil, fmt.Errorf("failed to init KMS: %w", err)
 	}
 
@@ -740,7 +795,7 @@ func NewVolumeOptionsFromStaticVolume(
 	// store NOT of static boolean
 	opts.ProvisionVolume = !staticVol
 
-	clusterData, err := GetClusterInformation(options)
+	clusterData, _, err := GetClusterInformation(options, nil)
 	if err != nil {
 		return nil, nil, err
 	}

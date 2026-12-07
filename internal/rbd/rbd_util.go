@@ -33,6 +33,7 @@ import (
 	librbd "github.com/ceph/go-ceph/rbd"
 	"github.com/ceph/go-ceph/rbd/admin"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/cloud-provider/volume/helpers"
 	mount "k8s.io/mount-utils"
@@ -188,6 +189,8 @@ type rbdVolume struct {
 	TopologyPools       *[]util.TopologyConstrainedPool
 	TopologyRequirement *csi.TopologyRequirement
 	Topology            map[string]string
+	AccessibleTopologies []map[string]string
+	ProvisionerSecretRef corev1.SecretReference
 	// DataPool is where the data for images in `Pool` are stored, this is used as the `--data-pool`
 	// argument when the pool is created, and is not used anywhere else
 	DataPool           string
@@ -1601,6 +1604,7 @@ func genVolFromVolumeOptions(
 	ctx context.Context,
 	volOptions map[string]string,
 	disableInUseChecks, checkClusterIDMapping bool,
+	topologyReq *csi.TopologyRequirement,
 ) (*rbdVolume, error) {
 	var (
 		ok         bool
@@ -1610,27 +1614,55 @@ func genVolFromVolumeOptions(
 
 	rbdVol := &rbdVolume{}
 
-	rbdVol.Pool, ok = volOptions["pool"]
-	if !ok {
-		if _, ok = volOptions["topologyConstrainedPools"]; !ok {
-			return nil, errors.New("empty pool name or topologyConstrainedPools to provision volume")
-		}
-	}
-
-	rbdVol.DataPool = volOptions["dataPool"]
 	if namePrefix, ok = volOptions["volumeNamePrefix"]; ok {
 		rbdVol.NamePrefix = namePrefix
 	}
 
-	clusterID, err := util.GetClusterID(volOptions)
-	if err != nil {
-		return nil, err
-	}
-	rbdVol.Monitors, rbdVol.ClusterID, err = util.GetMonsAndClusterID(ctx, clusterID, checkClusterIDMapping)
-	if err != nil {
-		log.ErrorLog(ctx, "failed getting mons (%s)", err)
+	if util.HasTopologyIDParameter(volOptions) {
+		if err = util.ValidateTopologyCreateRequirements(volOptions, topologyReq); err != nil {
+			return nil, err
+		}
+		topologyID := volOptions[util.TopologyIDKey]
+		selected, selErr := util.SelectClusterByTopology(
+			util.CsiConfigFile, topologyID, util.DriverKindRBD, topologyReq)
+		if selErr != nil {
+			return nil, selErr
+		}
+		rbdVol.ClusterID = selected.Cluster.ClusterID
+		rbdVol.Monitors, err = util.Mons(util.CsiConfigFile, rbdVol.ClusterID)
+		if err != nil {
+			return nil, err
+		}
+		rbdVol.AccessibleTopologies = selected.AccessibleTopologies
+		if len(selected.AccessibleTopologies) > 0 {
+			rbdVol.Topology = selected.AccessibleTopologies[0]
+		}
+		cfgPool, cfgDataPool := util.PoolFromClusterConfig(&selected.Cluster, util.DriverKindRBD)
+		rbdVol.Pool = firstNonEmpty(cfgPool, volOptions["pool"])
+		rbdVol.DataPool = firstNonEmpty(cfgDataPool, volOptions["dataPool"])
+		if ref := util.ProvisionerSecretRefFromCluster(&selected.Cluster, util.DriverKindRBD); ref != nil {
+			rbdVol.ProvisionerSecretRef = *ref
+		}
+	} else {
+		rbdVol.Pool, ok = volOptions["pool"]
+		if !ok {
+			if _, ok = volOptions["topologyConstrainedPools"]; !ok {
+				return nil, errors.New("empty pool name or topologyConstrainedPools to provision volume")
+			}
+		}
 
-		return nil, err
+		rbdVol.DataPool = volOptions["dataPool"]
+
+		clusterID, cErr := util.GetClusterID(volOptions)
+		if cErr != nil {
+			return nil, cErr
+		}
+		rbdVol.Monitors, rbdVol.ClusterID, err = util.GetMonsAndClusterID(ctx, clusterID, checkClusterIDMapping)
+		if err != nil {
+			log.ErrorLog(ctx, "failed getting mons (%s)", err)
+
+			return nil, err
+		}
 	}
 
 	rbdVol.RadosNamespace, err = util.GetRBDRadosNamespace(util.CsiConfigFile, rbdVol.ClusterID)
@@ -1661,7 +1693,24 @@ func genVolFromVolumeOptions(
 		return nil, err
 	}
 
+	if rbdVol.Pool == "" {
+		if _, ok = volOptions["topologyConstrainedPools"]; !ok && !util.HasTopologyIDParameter(volOptions) {
+			return nil, errors.New("empty pool name or topologyConstrainedPools to provision volume")
+		}
+		if rbdVol.Pool == "" && util.HasTopologyIDParameter(volOptions) {
+			return nil, errors.New("missing pool name for topologyID StorageClass (set pool in StorageClass or config)")
+		}
+	}
+
 	return rbdVol, nil
+}
+
+func firstNonEmpty(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+
+	return fallback
 }
 
 func (ri *rbdImage) setStripeConfiguration(options map[string]string) error {
