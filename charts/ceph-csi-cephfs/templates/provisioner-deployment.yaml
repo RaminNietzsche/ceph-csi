@@ -149,6 +149,7 @@ spec:
             - "--leader-election=true"
             - "--retry-interval-start=500ms"
             - "--extra-create-metadata=true"
+            - "--immediate-topology=false"
             - "--automaxprocs=true"
             - "--prevent-volume-mode-conversion=true"
 {{- if and .Values.provisioner.provisioner.args .Values.provisioner.provisioner.args.httpEndpointPort }}

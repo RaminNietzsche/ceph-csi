@@ -101,6 +101,7 @@ spec:
             - "--retry-interval-start=500ms"
             - "--prevent-volume-mode-conversion=true"
             - "--extra-create-metadata=true"
+            - "--immediate-topology=false"
             - "--http-endpoint=[$(POD_IP)]:8090"
           env:
             - name: ADDRESS

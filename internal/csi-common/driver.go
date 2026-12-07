@@ -84,6 +84,16 @@ func NewCSIDriver(name, v, nodeID, instance string, enableFencing bool) *CSIDriv
 	return &driver
 }
 
+// HasTopology returns true when the driver was started with --domainlabels.
+func (d *CSIDriver) HasTopology() bool {
+	return len(d.topology) > 0
+}
+
+// SetTopology sets the topology map on the driver.
+func (d *CSIDriver) SetTopology(topology map[string]string) {
+	d.topology = topology
+}
+
 // GetInstance returns the instance identification of the CSI driver.
 func (d *CSIDriver) GetInstanceID() string {
 	return d.instance

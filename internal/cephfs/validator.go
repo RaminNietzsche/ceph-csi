@@ -37,6 +37,19 @@ func (cs *cephfsControllerServer) validateCreateVolumeRequest(req *csi.CreateVol
 		return status.Error(codes.InvalidArgument, "volume Name cannot be empty")
 	}
 
+	options := req.GetParameters()
+	if err := util.ValidateTopologyStorageClassParameters(options); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := util.ValidateTopologyCreateRequirements(options, req.GetAccessibilityRequirements()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	if !util.HasTopologyIDParameter(options) {
+		if value, ok := options["clusterID"]; !ok || value == "" {
+			return status.Error(codes.InvalidArgument, "empty cluster ID to provision volume from")
+		}
+	}
+
 	reqCaps := req.GetVolumeCapabilities()
 	if reqCaps == nil {
 		return status.Error(codes.InvalidArgument, "volume Capabilities cannot be empty")

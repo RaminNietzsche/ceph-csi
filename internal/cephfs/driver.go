@@ -176,6 +176,13 @@ func (fs *cephfsDriver) Run(conf *util.Config) {
 	}
 
 	if conf.IsControllerServer {
+		if conf.DomainLabels != "" {
+			controllerTopology, topoErr := util.GetTopologyFromDomainLabels(
+				conf.DomainLabels, conf.NodeID, conf.DriverName)
+			if topoErr == nil {
+				fs.cd.SetTopology(controllerTopology)
+			}
+		}
 		fs.cs = NewControllerServer(fs.cd, conf.ClusterName)
 	}
 	if !conf.IsControllerServer && !conf.IsNodeServer {
