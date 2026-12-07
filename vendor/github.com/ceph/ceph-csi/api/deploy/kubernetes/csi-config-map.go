@@ -23,11 +23,6 @@ import (
 type ClusterInfo struct {
 	// ClusterID is used for unique identification
 	ClusterID string `json:"clusterID"`
-	// TopologyDomainLabels maps Kubernetes topology labels to values,
-	// enabling topology-aware cluster selection. When set, the CSI driver
-	// can select this cluster based on the node's topology zone.
-	// Example: {"topology.kubernetes.io/zone": "zone-a"}
-	TopologyDomainLabels map[string]string `json:"topologyDomainLabels,omitempty"`
 	// Monitors is monitor list for corresponding cluster ID
 	Monitors []string `json:"monitors"`
 	// CephFS contains CephFS specific options
@@ -38,6 +33,10 @@ type ClusterInfo struct {
 	NFS NFS `json:"nfs"`
 	// Read affinity map options
 	ReadAffinity ReadAffinity `json:"readAffinity"`
+	// ReplicationDestination defines the destination cluster for replication.
+	// Populated by ceph-csi-operator from ReplicationDestinationConfig CR.
+	// +optional
+	ReplicationDestination *ReplicationDestinationInfo `json:"replicationDestination,omitempty"`
 }
 
 type CephFS struct {
@@ -54,21 +53,6 @@ type CephFS struct {
 	// ControllerPublishSecretRef contains the secret reference for controller
 	// publish operations.
 	ControllerPublishSecretRef corev1.SecretReference `json:"controllerPublishSecretRef"`
-	// FsName is the name of the CephFS filesystem to use for volumes provisioned
-	// in this cluster. When set, overrides the fsName StorageClass parameter.
-	FsName string `json:"fsName,omitempty"`
-	// Pool is the optional CephFS pool used for subvolume layout.
-	// When set, overrides the pool StorageClass parameter.
-	Pool string `json:"pool,omitempty"`
-	// ProvisionerSecretRef holds the per-cluster provisioner secret resolved
-	// from the v1 clusterIDs SC format entry.
-	ProvisionerSecretRef corev1.SecretReference `json:"provisionerSecretRef,omitempty"`
-	// NodeStageSecretRef holds the per-cluster node-stage secret resolved
-	// from the v1 clusterIDs SC format entry.
-	NodeStageSecretRef corev1.SecretReference `json:"nodeStageSecretRef,omitempty"`
-	// ControllerExpandSecretRef holds the per-cluster controller-expand secret
-	// resolved from the v1 clusterIDs SC format entry.
-	ControllerExpandSecretRef corev1.SecretReference `json:"controllerExpandSecretRef,omitempty"`
 }
 type RBD struct {
 	// symlink filepath for the network namespace where we need to execute commands.
@@ -80,6 +64,9 @@ type RBD struct {
 	// ControllerPublishSecretRef contains the secret reference for controller
 	// publish operations.
 	ControllerPublishSecretRef corev1.SecretReference `json:"controllerPublishSecretRef"`
+	// NodePublishSecretRef contains the secret reference for node publish
+	// operations. Used for retrieving QoS metadata during NodePublishVolume.
+	NodePublishSecretRef corev1.SecretReference `json:"nodePublishSecretRef"`
 }
 
 type NFS struct {
@@ -92,19 +79,28 @@ type ReadAffinity struct {
 	CrushLocationLabels []string `json:"crushLocationLabels"`
 }
 
-// SCClusterEntry represents a single cluster entry in the v1 clusterIDs
-// StorageClass parameter YAML/JSON format. Each entry embeds per-cluster
-// secrets, filesystem options, and supported topology zones, so that the
-// ConfigMap needs to contain only monitors.
-type SCClusterEntry struct {
-	ClusterID                       string              `json:"clusterID"`
-	ProvisionerSecretName           string              `json:"csi.storage.k8s.io/provisioner-secret-name,omitempty"`
-	ProvisionerSecretNamespace      string              `json:"csi.storage.k8s.io/provisioner-secret-namespace,omitempty"`
-	NodeStageSecretName             string              `json:"csi.storage.k8s.io/node-stage-secret-name,omitempty"`
-	NodeStageSecretNamespace        string              `json:"csi.storage.k8s.io/node-stage-secret-namespace,omitempty"`
-	ControllerExpandSecretName      string              `json:"csi.storage.k8s.io/controller-expand-secret-name,omitempty"`
-	ControllerExpandSecretNamespace string              `json:"csi.storage.k8s.io/controller-expand-secret-namespace,omitempty"`
-	FsName                          string              `json:"fsName,omitempty"`
-	Pool                            string              `json:"pool,omitempty"`
-	TopologyDomainLabels            []map[string]string `json:"topologyDomainLabels,omitempty"`
+// ReplicationDestinationInfo contains destination cluster information for
+// replication. It enables the CSI driver to map source volume/group IDs
+// to destination volume/group IDs when pool IDs differ across clusters.
+type ReplicationDestinationInfo struct {
+	// RemoteClusterID is the clusterID of the destination cluster
+	RemoteClusterID string `json:"remoteClusterID"`
+	// RBD contains RBD-specific replication destination configuration
+	// +optional
+	RBD *RemoteRBDDetails `json:"rbd,omitempty"`
+}
+
+// RemoteRBDDetails contains RBD-specific remote cluster details for replication.
+type RemoteRBDDetails struct {
+	// RemotePoolMapping maps pool names to remote pool details.
+	// Key: pool name (e.g., "rbd", "replicapool")
+	// If empty, pool IDs are assumed identical on both clusters.
+	// +optional
+	RemotePoolMapping map[string]RemotePoolDetails `json:"remotePoolMapping,omitempty"`
+}
+
+// RemotePoolDetails contains details of a pool on the remote cluster.
+type RemotePoolDetails struct {
+	// PoolID is the remote pool ID as a decimal string (e.g., "5")
+	PoolID string `json:"poolID"`
 }
