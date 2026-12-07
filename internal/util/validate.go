@@ -95,9 +95,7 @@ func ValidateNodeStageVolumeRequest(req *csi.NodeStageVolumeRequest) error {
 	}
 
 	if req.GetSecrets() == nil || len(req.GetSecrets()) == 0 {
-		if req.GetVolumeContext()["clusterSecretName"] == "" {
-			return status.Error(codes.InvalidArgument, "stage secrets cannot be nil or empty")
-		}
+		return status.Error(codes.InvalidArgument, "stage secrets cannot be nil or empty")
 	}
 
 	// validate stagingpath exists
