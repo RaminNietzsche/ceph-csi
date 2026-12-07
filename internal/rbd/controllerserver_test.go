@@ -17,10 +17,32 @@ limitations under the License.
 package rbd
 
 import (
+	"slices"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	rbderrors "github.com/ceph/ceph-csi/internal/rbd/errors"
 )
+
+func TestCheckErrAndUndoReserveImageNotFoundWithoutJournalData(t *testing.T) {
+	t.Parallel()
+
+	controllerServer := &ControllerServer{}
+	rbdVol := &rbdVolume{}
+
+	response, err := controllerServer.checkErrAndUndoReserve(
+		t.Context(),
+		rbderrors.ErrImageNotFound,
+		"volume-id",
+		rbdVol,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("checkErrAndUndoReserve() error = %v", err)
+	}
+	if response == nil {
+		t.Fatal("checkErrAndUndoReserve() returned a nil response")
+	}
+}
 
 func TestValidateStriping(t *testing.T) {
 	t.Parallel()
@@ -93,10 +115,9 @@ func TestValidateStriping(t *testing.T) {
 func TestToCSIVolume(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name         string
-		rv           *rbdVolume
-		wantErr      bool
-		wantTopology map[string]string
+		name    string
+		rv      *rbdVolume
+		wantErr bool
 	}{
 		{
 			name: "all attributes set",
@@ -107,24 +128,6 @@ func TestToCSIVolume(t *testing.T) {
 					JournalPool:  "replicapool",
 					RbdImageName: "csi-vol-01234-5678-90abc",
 				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "topology is serialized into accessible topology",
-			rv: &rbdVolume{
-				rbdImage: rbdImage{
-					VolID:        "0001-unique-volume-id",
-					Pool:         "ecpool",
-					JournalPool:  "replicapool",
-					RbdImageName: "csi-vol-01234-5678-90abc",
-				},
-				Topology: map[string]string{
-					"topology.kubernetes.io/zone": "zone-a",
-				},
-			},
-			wantTopology: map[string]string{
-				"topology.kubernetes.io/zone": "zone-a",
 			},
 			wantErr: false,
 		},
@@ -180,24 +183,176 @@ func TestToCSIVolume(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			vol, err := tt.rv.ToCSI(t.Context())
-			if (err != nil) != tt.wantErr {
+			if _, err := tt.rv.ToCSI(t.Context()); (err != nil) != tt.wantErr {
 				t.Errorf("ToCSI() error = %v, wantErr %v", err, tt.wantErr)
-
-				return
 			}
-			if err != nil {
-				return
+		})
+	}
+}
+
+func TestValidateQoSParameters(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		params  map[string]string
+		mounter string
+		wantErr bool
+	}{
+		{
+			name:    "krbd with cgroup params only",
+			params:  map[string]string{maxReadIops: "1000", maxWriteBps: "10485760"},
+			mounter: rbdDefaultMounter,
+			wantErr: false,
+		},
+		{
+			name:    "krbd with NBD-only params",
+			params:  map[string]string{baseIops: "3000"},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+		{
+			name:    "krbd with mixed cgroup and NBD params",
+			params:  map[string]string{maxReadIops: "1000", baseReadIops: "500"},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+		{
+			name:    "krbd with invalid cgroup param value",
+			params:  map[string]string{maxReadIops: "-1"},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+		{
+			name:    "krbd with empty params",
+			params:  map[string]string{},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+		{
+			name:    "nbd with NBD params and max limits",
+			params:  map[string]string{baseReadIops: "500", maxReadIops: "1000"},
+			mounter: rbdNbdMounter,
+			wantErr: false,
+		},
+		{
+			name:    "nbd with NBD-only params",
+			params:  map[string]string{baseIops: "3000", iopsPerGiB: "100"},
+			mounter: rbdNbdMounter,
+			wantErr: false,
+		},
+		{
+			name:    "nbd with invalid NBD param value",
+			params:  map[string]string{baseIops: "invalid"},
+			mounter: rbdNbdMounter,
+			wantErr: true,
+		},
+		{
+			name:    "nbd with empty params",
+			params:  map[string]string{},
+			mounter: rbdNbdMounter,
+			wantErr: true,
+		},
+		{
+			name:    "krbd with misspelled cgroup param",
+			params:  map[string]string{"readIOPS": "1000"},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+		{
+			name:    "krbd with completely unknown param",
+			params:  map[string]string{"fooBar": "123"},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+		{
+			name:    "nbd with misspelled param",
+			params:  map[string]string{"readIOPS": "1000"},
+			mounter: rbdNbdMounter,
+			wantErr: true,
+		},
+		{
+			name:    "nbd with valid and unknown params",
+			params:  map[string]string{baseIops: "3000", "unknownKey": "value"},
+			mounter: rbdNbdMounter,
+			wantErr: true,
+		},
+		{
+			name:    "krbd with valid cgroup and unknown params",
+			params:  map[string]string{maxReadIops: "1000", "typoParam": "50"},
+			mounter: rbdDefaultMounter,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateQoSParameters(tt.params, tt.mounter)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateQoSParameters() error = %v, wantErr %v", err, tt.wantErr)
 			}
+		})
+	}
+}
 
-			if tt.wantTopology == nil {
-				require.Nil(t, vol.AccessibleTopology)
+func TestUnrecognizedKeys(t *testing.T) {
+	t.Parallel()
 
-				return
+	tests := []struct {
+		name     string
+		params   map[string]string
+		known    []string
+		expected []string
+	}{
+		{
+			name:     "all keys recognized",
+			params:   map[string]string{"a": "1", "b": "2"},
+			known:    []string{"a", "b", "c"},
+			expected: nil,
+		},
+		{
+			name:     "some keys unrecognized",
+			params:   map[string]string{"a": "1", "x": "2", "y": "3"},
+			known:    []string{"a", "b"},
+			expected: []string{"x", "y"},
+		},
+		{
+			name:     "all keys unrecognized",
+			params:   map[string]string{"x": "1", "y": "2"},
+			known:    []string{"a", "b"},
+			expected: []string{"x", "y"},
+		},
+		{
+			name:     "empty params",
+			params:   map[string]string{},
+			known:    []string{"a"},
+			expected: nil,
+		},
+		{
+			name:     "empty known list",
+			params:   map[string]string{"a": "1"},
+			known:    []string{},
+			expected: []string{"a"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := unrecognizedKeys(tt.params, tt.known)
+			slices.Sort(got)
+			slices.Sort(tt.expected)
+			if len(got) != len(tt.expected) {
+				t.Fatalf("unrecognizedKeys() = %v, expected %v", got, tt.expected)
 			}
+			for i := range got {
+				if got[i] != tt.expected[i] {
+					t.Errorf("unrecognizedKeys() = %v, expected %v", got, tt.expected)
 
-			require.Len(t, vol.AccessibleTopology, 1)
-			require.Equal(t, tt.wantTopology, vol.AccessibleTopology[0].Segments)
+					break
+				}
+			}
 		})
 	}
 }

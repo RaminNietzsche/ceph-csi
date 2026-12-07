@@ -24,6 +24,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	librbd "github.com/ceph/go-ceph/rbd"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -34,6 +35,7 @@ import (
 	utilexec "k8s.io/utils/exec"
 
 	csicommon "github.com/ceph/ceph-csi/internal/csi-common"
+	hc "github.com/ceph/ceph-csi/internal/health-checker"
 	rbderrors "github.com/ceph/ceph-csi/internal/rbd/errors"
 	"github.com/ceph/ceph-csi/internal/util"
 	"github.com/ceph/ceph-csi/internal/util/file"
@@ -49,12 +51,25 @@ type NodeServer struct {
 	*csicommon.DefaultNodeServer
 	// A map storing all volumes with ongoing operations so that additional operations
 	// for that same volume (as defined by VolumeID) return an Aborted error
-	VolumeLocks *util.IDLocker
+	VolumeLocks   *util.IDLocker
+	healthChecker hc.Manager
+
+	// chainSupportsDiffIterate caches whether a volume's full image chain
+	// supports DiffIterate (object-map, fast-diff and exclusive-lock enabled
+	// on every image). Populated on first blockNodeGetVolumeStats call,
+	// evicted on NodeUnstageVolume. This avoids repeated Ceph round-trips
+	// since kubelet polls NodeGetVolumeStats every ~2 minutes.
+	chainSupportsDiffIterate sync.Map
 
 	// ext4HasPrezeroedSupport indicates whether the ext4 filesystem has support for pre-zeroed blocks.
 	ext4HasPrezeroedSupport featureFlag
 	// xfsHasReflinkSupport indicates whether the xfs filesystem has support for reflink.
 	xfsHasReflinkSupport featureFlag
+}
+
+// SetHealthChecker configures the manager used for volume health checks.
+func (ns *NodeServer) SetHealthChecker(manager hc.Manager) {
+	ns.healthChecker = manager
 }
 
 // stageTransaction struct represents the state a transaction was when it either completed
@@ -87,6 +102,7 @@ const (
 	staticVol        = "staticVolume"
 	volHealerCtx     = "volumeHealerContext"
 	tryOtherMounters = "tryOtherMounters"
+	xfsFilesystem    = "xfs"
 )
 
 var (
@@ -114,7 +130,7 @@ var (
 	}
 
 	mountDefaultOpts = map[string][]string{
-		"xfs": {"nouuid"},
+		xfsFilesystem: {"nouuid"},
 	}
 )
 
@@ -270,7 +286,7 @@ func initStaticVol(
 		volID = volCtx["imageName"]
 	}
 
-	rv, err := genVolFromVolumeOptions(ctx, volCtx, disableInUseChecks, true)
+	rv, err := genVolFromVolumeOptions(ctx, volCtx, disableInUseChecks, true, nil)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -289,9 +305,7 @@ func initDynamicVol(
 ) (*rbdVolume, error) {
 	rv, err := GenVolFromVolID(ctx, volID, cr, secrets)
 	if err != nil {
-		if rv != nil {
-			rv.Destroy(ctx)
-		}
+		rv.Destroy(ctx)
 		log.ErrorLog(ctx, "error generating volume %s: %v", volID, err)
 
 		return nil, status.Errorf(codes.Internal, "error generating volume %s: %v", volID, err)
@@ -352,22 +366,14 @@ func (ns *NodeServer) NodeStageVolume(
 	}
 
 	volID := req.GetVolumeId()
-	secrets := req.GetSecrets()
-	if len(secrets) == 0 {
-		clusterSecretName := req.GetVolumeContext()["clusterSecretName"]
-		if clusterSecretName != "" {
-			namespace, nsErr := util.GetPodNamespace()
-			if nsErr != nil {
-				return nil, status.Error(codes.InvalidArgument, nsErr.Error())
-			}
-			secrets, err = k8s.GetSecret(clusterSecretName, namespace)
-			if err != nil {
-				return nil, status.Error(codes.InvalidArgument, err.Error())
-			}
-		}
+	volCtx := req.GetVolumeContext()
+	clusterID := volCtx[util.ClusterIDKey]
+	stageSecrets, err := util.NodeStageSecretsForCluster(
+		req.GetSecrets(), clusterID, util.DriverKindRBD, volCtx)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-
-	cr, err := util.NewUserCredentialsWithMigration(secrets)
+	cr, err := util.NewUserCredentialsWithMigration(stageSecrets)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -382,6 +388,7 @@ func (ns *NodeServer) NodeStageVolume(
 	stagingParentPath := req.GetStagingTargetPath()
 	stagingTargetPath := stagingParentPath + "/" + volID
 
+	isBlock := req.GetVolumeCapability().GetBlock() != nil
 	isHealer := parseBoolOption(ctx, req.GetVolumeContext(), volHealerCtx, false)
 	if !isHealer {
 		var isNotMnt bool
@@ -391,6 +398,12 @@ func (ns *NodeServer) NodeStageVolume(
 			return nil, status.Error(codes.Internal, err.Error())
 		} else if !isNotMnt {
 			log.DebugLog(ctx, "rbd: volume %s is already mounted to %s, skipping", volID, stagingTargetPath)
+
+			if stashErr := stashVolumeInfo(volID, &volumeInfo{IsBlockMode: isBlock}); stashErr != nil {
+				log.WarningLog(ctx, "failed to stash volume info for %s: %v", volID, stashErr)
+			}
+
+			ns.startSharedHealthChecker(ctx, volID, stagingTargetPath, isBlock)
 
 			return &csi.NodeStageVolumeResponse{}, nil
 		}
@@ -407,11 +420,21 @@ func (ns *NodeServer) NodeStageVolume(
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	if rv.NetNamespaceFilePath != "" {
+		log.WarningLog(ctx, "netNamespaceFilePath is deprecated and will be removed in a future version. "+
+			"Please migrate to using host networking for CSI plugin pods.")
+	}
 	if isHealer {
 		err = healerStageTransaction(ctx, cr, rv, stagingParentPath)
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
+
+		if stashErr := stashVolumeInfo(volID, &volumeInfo{IsBlockMode: isBlock}); stashErr != nil {
+			log.WarningLog(ctx, "failed to stash volume info for %s: %v", volID, stashErr)
+		}
+
+		ns.startSharedHealthChecker(ctx, volID, stagingTargetPath, isBlock)
 
 		return &csi.NodeStageVolumeResponse{}, nil
 	}
@@ -450,6 +473,12 @@ func (ns *NodeServer) NodeStageVolume(
 		"rbd: successfully mounted volume %s to stagingTargetPath %s",
 		volID,
 		stagingTargetPath)
+
+	if stashErr := stashVolumeInfo(volID, &volumeInfo{IsBlockMode: isBlock}); stashErr != nil {
+		log.WarningLog(ctx, "failed to stash volume info for %s: %v", volID, stashErr)
+	}
+
+	ns.startSharedHealthChecker(ctx, volID, stagingTargetPath, isBlock)
 
 	return &csi.NodeStageVolumeResponse{}, nil
 }
@@ -555,10 +584,8 @@ func (ns *NodeServer) stageTransaction(
 	log.DebugLog(ctx, "rbd image: %s was successfully mapped at %s\n",
 		volOptions, devicePath)
 
-	// userspace mounters like nbd need the device path as a reference while
-	// restarting the userspace processes on a nodeplugin restart. For kernel
-	// mounter(krbd) we don't need it as there won't be any process running
-	// in userspace, hence we don't store the device path for krbd devices.
+	// Store the raw device path for nbd before encryption processing.
+	// The nbd healer uses this path to re-attach the device on restart.
 	if volOptions.Mounter == rbdNbdMounter {
 		err = updateRBDImageMetadataStash(req.GetStagingTargetPath(), devicePath)
 		if err != nil {
@@ -581,6 +608,13 @@ func (ns *NodeServer) stageTransaction(
 	if volOptions.isFileEncrypted() {
 		if err = fscrypt.InitializeNode(ctx); err != nil {
 			return transaction, fmt.Errorf("file encryption setup for %s failed: %w", volOptions.VolID, err)
+		}
+	}
+
+	if volOptions.Mounter != rbdNbdMounter {
+		err = updateRBDImageMetadataStash(req.GetStagingTargetPath(), devicePath)
+		if err != nil {
+			return transaction, err
 		}
 	}
 
@@ -835,6 +869,21 @@ func (ns *NodeServer) createStageMountPoint(ctx context.Context, mountPath strin
 	return nil
 }
 
+// startSharedHealthChecker starts a health-checker on the stagingTargetPath.
+// This checker can be shared between multiple containers.
+// TODO: Add a real health checker for block-mode volumes.
+func (ns *NodeServer) startSharedHealthChecker(ctx context.Context, volumeID, dir string, isBlock bool) {
+	var checkerType hc.CheckerType = hc.StatCheckerType
+	if isBlock {
+		checkerType = hc.NoOpCheckerType
+	}
+
+	err := ns.healthChecker.StartSharedChecker(volumeID, dir, checkerType)
+	if err != nil {
+		log.WarningLog(ctx, "failed to start healthchecker: %v", err)
+	}
+}
+
 // NodePublishVolume mounts the volume mounted to the device path to the target
 // path.
 func (ns *NodeServer) NodePublishVolume(
@@ -874,30 +923,177 @@ func (ns *NodeServer) NodePublishVolume(
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	if isMnt {
-		return &csi.NodePublishVolumeResponse{}, nil
+	if !isMnt {
+		fileEncrypted, err := IsFileEncrypted(ctx, req.GetVolumeContext())
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if fileEncrypted {
+			stagingPath = fscrypt.AppendEncyptedSubdirectory(stagingPath)
+			if err = fscrypt.IsDirectoryUnlocked(stagingPath, req.GetVolumeCapability().GetMount().GetFsType()); err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
+		}
+
+		// Publish Path
+		err = ns.mountVolume(ctx, stagingPath, req)
+		if err != nil {
+			return nil, err
+		}
+
+		log.DebugLog(ctx, "rbd: successfully mounted stagingPath %s to targetPath %s", stagingPath, targetPath)
 	}
 
-	fileEncrypted, err := IsFileEncrypted(ctx, req.GetVolumeContext())
+	// Apply cgroup v2 QoS if configured.
+	// This runs even when the volume is already mounted (isMnt == true) to
+	// handle the case where the node server restarted after mounting but
+	// before QoS was applied.
+	err = ns.applyCgroupQoSIfConfigured(ctx, req)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-	if fileEncrypted {
-		stagingPath = fscrypt.AppendEncyptedSubdirectory(stagingPath)
-		if err = fscrypt.IsDirectoryUnlocked(stagingPath, req.GetVolumeCapability().GetMount().GetFsType()); err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
+		log.ErrorLog(ctx, "failed to apply cgroup QoS for volume %s: %v", volID, err)
+		// Timed out waiting for the pod lock; let kubelet retry so QoS
+		// limits are not silently skipped.
+		if errors.Is(err, rbderrors.ErrAborted) {
+			return nil, status.Error(codes.Aborted, err.Error())
 		}
 	}
 
-	// Publish Path
-	err = ns.mountVolume(ctx, stagingPath, req)
-	if err != nil {
-		return nil, err
+	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+func (ns *NodeServer) applyCgroupQoSIfConfigured(
+	ctx context.Context,
+	req *csi.NodePublishVolumeRequest,
+) error {
+	// Get pod UID from volume context (requires podInfoOnMount enabled).
+	podUID := req.GetVolumeContext()[util.VolumeContextPodUIDKey]
+	if podUID == "" {
+		log.DebugLog(ctx, "pod UID not available, skipping cgroup QoS")
+
+		return nil
 	}
 
-	log.DebugLog(ctx, "rbd: successfully mounted stagingPath %s to targetPath %s", stagingPath, targetPath)
+	volID := req.GetVolumeId()
 
-	return &csi.NodePublishVolumeResponse{}, nil
+	// Get device path from staging metadata.
+	// The stash is created at the staging target path (without volumeID) during NodeStageVolume.
+	imgInfo, err := lookupRBDImageMetadataStash(req.GetStagingTargetPath())
+	if err != nil {
+		log.ErrorLog(ctx, "failed to lookup image metadata for cgroup QoS: %v", err)
+
+		return err
+	}
+
+	devicePath := imgInfo.DevicePath
+	if devicePath == "" {
+		log.WarningLog(ctx, "device path not found in metadata, skipping cgroup QoS")
+
+		return nil
+	}
+
+	// Get credentials to access the volume metadata.
+	cr, err := ns.getNodePublishCredentials(ctx, req)
+	if err != nil {
+		log.WarningLog(ctx, "failed to get NodePublish credentials for cgroup QoS, skipping: %v", err)
+
+		return nil
+	}
+
+	// Backward compatibility: QoS requires credentials to read RBD image metadata.
+	// If credentials are not configured, gracefully skip QoS to avoid breaking
+	// existing PVCs that don't have NodePublish secrets configured.
+	if cr == nil {
+		log.WarningLog(ctx, "NodePublish secret not configured, skipping cgroup QoS for volume %s", volID)
+
+		return nil
+	}
+	defer cr.DeleteCredentials()
+
+	// Initialize volume to access metadata.
+	isStaticVol := parseBoolOption(ctx, req.GetVolumeContext(), staticVol, false)
+	var rv *rbdVolume
+	if isStaticVol {
+		rv, err = initStaticVol(ctx, volID, req.GetVolumeContext(), false)
+	} else {
+		rv, err = initDynamicVol(ctx, volID, cr, req.GetSecrets(), req.GetVolumeContext())
+	}
+	if err != nil {
+		log.WarningLog(ctx, "failed to initialize volume for cgroup QoS, skipping: %v", err)
+		// Backward compatibility: If volume initialization fails, skip QoS
+		// rather than failing the mount. This ensures existing volumes continue
+		// to work even if there are issues accessing metadata.
+		return nil
+	}
+	defer rv.Destroy(ctx)
+
+	qos, err := rv.getCgroupQoSForDevice(ctx, devicePath)
+	if err != nil {
+		return err
+	}
+	if qos == nil {
+		return nil
+	}
+
+	// A pod can have multiple volumes published concurrently; serialize only
+	// the io.max update so volumes without QoS are never blocked.
+	err = acquirePodLock(ctx, ns.VolumeLocks, podUID)
+	if err != nil {
+		return err
+	}
+	defer ns.VolumeLocks.Release(podUID)
+
+	log.UsefulLog(ctx, "applying cgroup QoS for volume %s on device %s to pod %s", volID, qos.deviceID, podUID)
+	err = qos.applyCgroupQoS(ctx, podUID)
+	if err != nil {
+		return fmt.Errorf("failed to apply cgroup QoS for volume %s: %w", volID, err)
+	}
+
+	log.UsefulLog(ctx, "successfully applied cgroup QoS for volume %s", volID)
+
+	return nil
+}
+
+// getNodePublishCredentials retrieves credentials for NodePublishVolume operation.
+// This is required for cgroup QoS to access RBD image metadata.
+// Returns (nil, nil) if no secret is configured to maintain backward compatibility.
+func (ns *NodeServer) getNodePublishCredentials(
+	ctx context.Context,
+	req *csi.NodePublishVolumeRequest,
+) (*util.Credentials, error) {
+	// Try to get secret from req.GetSecrets() first (passed from StorageClass).
+	secrets := req.GetSecrets()
+	if len(secrets) > 0 {
+		return util.NewUserCredentialsWithMigration(secrets)
+	}
+
+	// Fall back to getting secret from CSI ConfigMap (rbd.nodePublishSecretRef).
+	volCtx := req.GetVolumeContext()
+	clusterID, err := util.GetClusterID(volCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get cluster ID: %w", err)
+	}
+
+	secretName, secretNamespace, err := util.GetRBDNodePublishSecretRef(util.CsiConfigFile, clusterID)
+	if err != nil {
+		log.ErrorLog(ctx, "error retrieving NodePublish secret config for cluster %s: %v", clusterID, err)
+
+		return nil, nil
+	}
+
+	if secretName == "" || secretNamespace == "" {
+		log.DebugLog(ctx, "NodePublish secret not configured for cluster %s", clusterID)
+		// Backward compatibility: Return nil credentials to indicate no secret.
+		return nil, nil
+	}
+
+	// Get secret from Kubernetes.
+	secretData, err := k8s.GetSecret(secretName, secretNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get NodePublish secret %s/%s: %w",
+			secretNamespace, secretName, err)
+	}
+
+	return util.NewUserCredentialsWithMigration(secretData)
 }
 
 func (ns *NodeServer) mountVolumeToStagePath(
@@ -951,7 +1147,7 @@ func (ns *NodeServer) mountVolumeToStagePath(
 			if fileEncryption {
 				args = append(args, "-Oencrypt")
 			}
-		case "xfs":
+		case xfsFilesystem:
 			// always disable reflink
 			// TODO: make enabling an option, see ceph/ceph-csi#1256
 			if ns.xfsSupportsReflink() {
@@ -1074,6 +1270,9 @@ func (ns *NodeServer) NodeUnpublishVolume(
 	}
 	defer ns.VolumeLocks.Release(targetPath)
 
+	// stop the health-checker that may have been started in NodeGetVolumeStats()
+	ns.healthChecker.StopChecker(req.GetVolumeId(), targetPath)
+
 	isMnt, err := ns.Mounter.IsMountPoint(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1130,6 +1329,8 @@ func (ns *NodeServer) NodeUnstageVolume(
 	}
 
 	volID := req.GetVolumeId()
+
+	ns.healthChecker.StopSharedChecker(volID)
 
 	if acquired := ns.VolumeLocks.TryAcquire(volID); !acquired {
 		log.ErrorLog(ctx, util.VolumeOperationAlreadyExistsFmt, volID)
@@ -1188,6 +1389,11 @@ func (ns *NodeServer) NodeUnstageVolume(
 
 		// It was not mounted and image metadata is also missing, we are done as the last step in
 		// the staging transaction is complete
+		// remove the volume info stash for this volumeID (in case it exists)
+		if err = removeVolumeInfo(volID); err != nil {
+			log.WarningLog(ctx, "failed to remove volume info for %s: %v", volID, err)
+		}
+
 		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
 
@@ -1222,6 +1428,12 @@ func (ns *NodeServer) NodeUnstageVolume(
 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+
+	if err = removeVolumeInfo(volID); err != nil {
+		log.WarningLog(ctx, "failed to remove volume info for %s: %v", volID, err)
+	}
+
+	ns.chainSupportsDiffIterate.Delete(volID)
 
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
@@ -1528,6 +1740,68 @@ func (ns *NodeServer) NodeGetVolumeStats(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	if acquired := ns.VolumeLocks.TryAcquire(targetPath); !acquired {
+		return nil, status.Errorf(codes.Aborted, util.TargetPathOperationAlreadyExistsFmt, targetPath)
+	}
+	defer ns.VolumeLocks.Release(targetPath)
+
+	// Health check first, return without stats if unhealthy.
+	healthy, msg := ns.healthChecker.IsHealthy(volumeId, targetPath)
+
+	// If healthy and an error is returned, it either means that the checker
+	// was not started or it is running but has not completed its
+	// first health-check cycle yet.
+	// This could happen when the node-plugin was restarted and the
+	// volume is already staged and published.
+	if healthy && msg != nil {
+		// Start a StatChecker for the mounted targetPath, this prevents
+		// writing a file in the user-visible location. Ideally a (shared)
+		// FileChecker is started with the stagingTargetPath, but we can't
+		// get the stagingPath from the request easily.
+		// TODO: resolve the stagingPath like rbd.getStagingPath() does
+		// NOTE: rbd.getStagingPath() uses os.Stat() internally which
+		// if called synchronously, could block indefinitely.
+
+		var checkerType hc.CheckerType = hc.StatCheckerType
+		info, lookupErr := lookupVolumeInfo(volumeId)
+		if lookupErr == nil && info.IsBlockMode {
+			checkerType = hc.NoOpCheckerType
+		} else if lookupErr != nil {
+			log.WarningLog(ctx, "could not lookup volume info for %s: %v", volumeId, lookupErr)
+		}
+
+		// Start the background checker and return
+		// immediately instead of calling os.Stat() on this goroutine.
+		// If the mount is unresponsive, os.Stat() would block,
+		// holding the VolumeLock (acquired above) and preventing all future
+		// calls for this path from reaching isHealthy().
+		// The background checker will do the stat(), the next periodic
+		// call will pick up the result (or detect the timeout).
+		err = ns.healthChecker.StartChecker(volumeId, targetPath, checkerType)
+		if err != nil {
+			log.WarningLog(ctx, "failed to start healthchecker: %v", err)
+		}
+
+		return &csi.NodeGetVolumeStatsResponse{
+			VolumeCondition: &csi.VolumeCondition{
+				Abnormal: false,
+				Message:  "health checker started, status not yet available",
+			},
+		}, nil
+	}
+
+	// !healthy indicates a problem with the volume.
+	if !healthy {
+		return &csi.NodeGetVolumeStatsResponse{
+			VolumeCondition: &csi.VolumeCondition{
+				Abnormal: true,
+				Message:  msg.Error(),
+			},
+		}, nil
+	}
+
+	// warning: reaching here should mean that synchronous os.Stat()
+	// call is safe and will not indefinitely block/hang
 	stat, err := os.Stat(targetPath)
 	if err != nil {
 		if util.IsCorruptedMountError(err) {
@@ -1594,6 +1868,17 @@ func (ns *NodeServer) blockNodeGetVolumeStats(
 		return getBlockMetrics(ctx, targetPath)
 	}
 
+	hasCachedChainSupport := false
+	if cached, ok := ns.chainSupportsDiffIterate.Load(volumeId); ok {
+		supported, isBool := cached.(bool)
+		if isBool {
+			hasCachedChainSupport = true
+			if !supported {
+				return getBlockMetrics(ctx, targetPath)
+			}
+		}
+	}
+
 	secrets, err := k8s.GetSecret(secretName, secretNamespace)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to get secret from k8s: %v", err)
@@ -1607,10 +1892,31 @@ func (ns *NodeServer) blockNodeGetVolumeStats(
 
 	rv, err := GenVolFromVolID(ctx, volumeId, credentials, secrets)
 	if err != nil {
+		rv.Destroy(ctx)
+
 		return nil, status.Errorf(codes.Internal, "failed to generate volume from volume ID %s: %v",
 			volumeId, err)
 	}
 	defer rv.Destroy(ctx)
+
+	if !hasCachedChainSupport {
+		// DiffIterate requires object-map, fast-diff, and exclusive-lock on the entire chain.
+		requiredFeatures := librbd.FeatureObjectMap | librbd.FeatureFastDiff | librbd.FeatureExclusiveLock
+		hasRequiredFeatures, err := rv.allImageInChainHasFeature(ctx, requiredFeatures)
+		if err != nil {
+			log.ErrorLog(ctx, "failed to check required features on image chain %s: %v, falling back to block metrics",
+				rv, err)
+
+			return getBlockMetrics(ctx, targetPath)
+		}
+		ns.chainSupportsDiffIterate.Store(volumeId, hasRequiredFeatures)
+		if !hasRequiredFeatures {
+			log.DebugLog(ctx, "image %s or a parent lacks required features "+
+				"(object-map, fast-diff, exclusive-lock), skipping DiffIterate", rv)
+
+			return getBlockMetrics(ctx, targetPath)
+		}
+	}
 
 	usedBytes, err := rv.getUsedBytes(ctx)
 	if err != nil {
@@ -1629,7 +1935,7 @@ func (ns *NodeServer) blockNodeGetVolumeStats(
 		},
 		VolumeCondition: &csi.VolumeCondition{
 			Abnormal: false,
-			Message:  "volume is in a healthy condition",
+			Message:  "block-mode health checking is not supported",
 		},
 	}, nil
 }
@@ -1657,7 +1963,7 @@ func getBlockMetrics(
 		},
 		VolumeCondition: &csi.VolumeCondition{
 			Abnormal: false,
-			Message:  "volume is in a healthy condition",
+			Message:  "block-mode health checking is not supported",
 		},
 	}, nil
 }
@@ -1691,7 +1997,7 @@ func (ns *NodeServer) getMkfsArgs(fsType string) []string {
 		}
 
 		return []string{"-m0", "-Enodiscard,lazy_itable_init=1,lazy_journal_init=1"}
-	case "xfs":
+	case xfsFilesystem:
 		return []string{"-K"}
 	default:
 		log.WarningLogMsg("unknown fsType: %q, using default mkfs options", fsType)

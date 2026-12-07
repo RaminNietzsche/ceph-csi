@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 
 	osdAdmin "github.com/ceph/go-ceph/common/admin/osd"
@@ -80,22 +81,32 @@ func (cs *ControllerServer) validateVolumeReq(ctx context.Context, req *csi.Crea
 		return status.Error(codes.InvalidArgument, "volume Capabilities cannot be empty")
 	}
 	options := req.GetParameters()
-	if value, ok := options["clusterID"]; !ok || value == "" {
-		if _, ok := options["clusterTopologyConfigMap"]; !ok {
-			return status.Error(codes.InvalidArgument, "empty cluster ID to provision volume from")
-		}
+	if err := util.ValidateTopologyStorageClassParameters(options); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	poolValue, poolOK := options["pool"]
-	topologyConstrainedPoolsValue, topologyOK := options["topologyConstrainedPools"]
-	_, clusterTopologyOK := options["clusterTopologyConfigMap"]
-	if !poolOK {
-		if topologyOK && topologyConstrainedPoolsValue == "" {
-			return status.Error(codes.InvalidArgument, "empty pool name or topologyConstrainedPools to provision volume")
-		} else if !topologyOK && !clusterTopologyOK {
+	if err := util.ValidateTopologyCreateRequirements(options, req.GetAccessibilityRequirements()); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	hasTopology := util.HasTopologyIDParameter(options)
+	clusterIDVal, hasClusterID := options["clusterID"]
+	if !hasClusterID && !hasTopology {
+		return status.Error(codes.InvalidArgument, "missing clusterID or topologyID to provision volume from")
+	}
+	if hasClusterID && clusterIDVal == "" {
+		return status.Error(codes.InvalidArgument, "empty cluster ID to provision volume from")
+	}
+	if !hasTopology {
+		poolValue, poolOK := options["pool"]
+		topologyConstrainedPoolsValue, topologyOK := options["topologyConstrainedPools"]
+		if !poolOK {
+			if topologyOK && topologyConstrainedPoolsValue == "" {
+				return status.Error(codes.InvalidArgument, "empty pool name or topologyConstrainedPools to provision volume")
+			} else if !topologyOK {
+				return status.Error(codes.InvalidArgument, "missing or empty pool name to provision volume from")
+			}
+		} else if poolValue == "" {
 			return status.Error(codes.InvalidArgument, "missing or empty pool name to provision volume from")
 		}
-	} else if poolValue == "" {
-		return status.Error(codes.InvalidArgument, "missing or empty pool name to provision volume from")
 	}
 	if value, ok := options["dataPool"]; ok && value == "" {
 		return status.Error(codes.InvalidArgument, "empty datapool name to provision volume from")
@@ -153,11 +164,82 @@ func validateStriping(parameters map[string]string) error {
 	return nil
 }
 
+// validateQoSParameters validates QoS parameters from VolumeAttributesClass
+// based on the configured mounter type. The cgroup QoS params (maxReadIops,
+// maxWriteIops, maxReadBps, maxWriteBps) overlap with NBD max-limit params,
+// so disambiguation must be mounter-based.
+func validateQoSParameters(mutableParams map[string]string, mounter string) error {
+	if mounter == rbdNbdMounter {
+		// NBD mounter: only NBD QoS params are valid.
+		// The shared keys (maxReadIops, etc.) serve as NBD max limits here.
+		if HasQoSParams(mutableParams) {
+			if unknown := unrecognizedKeys(mutableParams, nbdQoSKnownKeys); len(unknown) > 0 {
+				return fmt.Errorf("mutable parameters %v are not recognized QoS parameters for %q mounter",
+					unknown, mounter)
+			}
+
+			return validateNBDQoSParams(mutableParams)
+		}
+
+		keys := slices.Sorted(maps.Keys(mutableParams))
+
+		return fmt.Errorf("mutable parameters %v for %q mounter are missing required base QoS parameters",
+			keys, mounter)
+	}
+
+	// krbd mounter: only cgroup v2 QoS params are supported.
+	// Reject any NBD-specific params that won't be applied via cgroup.
+	if HasQoSParams(mutableParams) {
+		keys := slices.Sorted(maps.Keys(mutableParams))
+
+		return fmt.Errorf("mutable parameters %v contain NBD-specific QoS parameters not supported with %q mounter",
+			keys, mounter)
+	}
+
+	if hasCgroupQoSParams(mutableParams) {
+		if unknown := unrecognizedKeys(mutableParams, cgroupQoSKnownKeys()); len(unknown) > 0 {
+			return fmt.Errorf("mutable parameters %v are not recognized QoS parameters for %q mounter",
+				unknown, mounter)
+		}
+
+		if err := validateCgroupQoSParams(mutableParams); err != nil {
+			return fmt.Errorf("invalid cgroup QoS parameters: %w", err)
+		}
+
+		return nil
+	}
+
+	keys := slices.Sorted(maps.Keys(mutableParams))
+
+	return fmt.Errorf("mutable parameters %v for %q mounter are missing required cgroup QoS parameters",
+		keys, mounter)
+}
+
+// unrecognizedKeys returns parameter keys not present in the known set.
+func unrecognizedKeys(params map[string]string, known []string) []string {
+	knownSet := make(map[string]struct{}, len(known))
+	for _, k := range known {
+		knownSet[k] = struct{}{}
+	}
+
+	var unknown []string
+	for k := range params {
+		if _, ok := knownSet[k]; !ok {
+			unknown = append(unknown, k)
+		}
+	}
+
+	slices.Sort(unknown)
+
+	return unknown
+}
+
 // parseVolCreateRequest take create volume `request` argument and make use of the
 // request arguments for subsequent calls.
 func (cs *ControllerServer) parseVolCreateRequest(
 	ctx context.Context,
 	req *csi.CreateVolumeRequest,
+	cr *util.Credentials,
 ) (*rbdVolume, error) {
 	// TODO (sbezverk) Last check for not exceeding total storage capacity
 
@@ -186,7 +268,8 @@ func (cs *ControllerServer) parseVolCreateRequest(
 		ctx,
 		req.GetParameters(),
 		isMultiWriter && isBlock,
-		false)
+		false,
+		req.GetAccessibilityRequirements())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -232,26 +315,41 @@ func (cs *ControllerServer) parseVolCreateRequest(
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	// store cluster topology information from the request if present
-	var clusterTopologyRequirement *csi.TopologyRequirement
-	rbdVol.ClusterTopologies, clusterTopologyRequirement, err = util.GetClusterTopologiesFromRequest(req)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	if rbdVol.TopologyRequirement == nil {
-		rbdVol.TopologyRequirement = clusterTopologyRequirement
+	// Validate QoS parameters from VolumeAttributesClass before creating the image.
+	// This ensures we fail early if parameters are invalid, avoiding orphaned resources.
+	mutableParams := req.GetMutableParameters()
+	if len(mutableParams) > 0 {
+		err = validateQoSParameters(mutableParams, rbdVol.Mounter)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+
+		// Store BaseVolSize for capacity-based QoS calculations.
+		if v, ok := mutableParams[baseVolSizeBytes]; ok && v != "" {
+			rbdVol.BaseVolSize = v
+		}
 	}
 
-	// parse QOS parameters from mutable parameters
-	err = rbdVol.SetQOS(ctx, req.GetMutableParameters())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+	if cr == nil || len(req.GetSecrets()) == 0 {
+		provisionerSecrets, sErr := util.ProvisionerSecretsForCluster(
+			req.GetSecrets(), rbdVol.ClusterID, util.DriverKindRBD)
+		if sErr != nil {
+			return nil, status.Error(codes.InvalidArgument, sErr.Error())
+		}
+		if cr != nil {
+			cr.DeleteCredentials()
+		}
+		cr, err = util.NewUserCredentialsWithMigration(provisionerSecrets)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
-	// Get QosParameters from SC if qos configuration existing in SC
-	err = rbdVol.SetQOS(ctx, req.GetParameters())
+	err = rbdVol.Connect(cr)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		log.ErrorLog(ctx, "failed to connect to volume %v: %v", rbdVol.RbdImageName, err)
+
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	// NOTE: rbdVol does not contain VolID and RbdImageName populated, everything
@@ -289,16 +387,15 @@ func (rbdVol *rbdVolume) ToCSI(ctx context.Context) (*csi.Volume, error) {
 		vol.VolumeContext["dataPool"] = rbdVol.DataPool
 	}
 
-	if rbdVol.ClusterSecretName != "" {
-		vol.VolumeContext["clusterSecretName"] = rbdVol.ClusterSecretName
-	}
-
-	if rbdVol.Topology != nil {
-		vol.AccessibleTopology = []*csi.Topology{
-			{
-				Segments: rbdVol.Topology,
-			},
+	if len(rbdVol.AccessibleTopologies) > 0 {
+		for _, zone := range rbdVol.AccessibleTopologies {
+			vol.AccessibleTopology = append(vol.AccessibleTopology, &csi.Topology{Segments: zone})
 		}
+	} else if rbdVol.Topology != nil {
+		vol.AccessibleTopology = []*csi.Topology{{Segments: rbdVol.Topology}}
+	}
+	if rbdVol.ClusterID != "" {
+		vol.VolumeContext["clusterID"] = rbdVol.ClusterID
 	}
 
 	return vol, nil
@@ -377,48 +474,24 @@ func (cs *ControllerServer) CreateVolume(
 		return nil, err
 	}
 
-	rbdVol, err := cs.parseVolCreateRequest(ctx, req)
+	// TODO: create/get a connection from the ConnPool, and do not pass the
+	// credentials to any of the utility functions.
+
+	var cr *util.Credentials
+	if len(req.GetSecrets()) > 0 {
+		cr, err = util.NewUserCredentialsWithMigration(req.GetSecrets())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+	if cr != nil {
+		defer cr.DeleteCredentials()
+	}
+	rbdVol, err := cs.parseVolCreateRequest(ctx, req, cr)
 	if err != nil {
 		return nil, err
 	}
 	defer rbdVol.Destroy(ctx)
-
-	selectedCluster := util.ClusterTopology{}
-	if rbdVol.ClusterTopologies != nil {
-		selectedCluster, _, err = util.FindClusterAndTopology(rbdVol.ClusterTopologies, rbdVol.TopologyRequirement)
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		if selectedCluster.ClusterID == "" {
-			return nil, status.Error(codes.InvalidArgument, "no matching cluster found for provided topology requirements")
-		}
-		// persist selected secret for volume context
-		rbdVol.ClusterSecretName = selectedCluster.SecretName
-	}
-
-	secrets := req.GetSecrets()
-	if len(secrets) == 0 && selectedCluster.SecretName != "" {
-		namespace, nsErr := util.GetPodNamespace()
-		if nsErr != nil {
-			return nil, status.Error(codes.InvalidArgument, nsErr.Error())
-		}
-		secrets, err = k8s.GetSecret(selectedCluster.SecretName, namespace)
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-	}
-	if len(secrets) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "missing credentials for provisioning")
-	}
-
-	// TODO: create/get a connection from the ConnPool, and do not pass the
-	// credentials to any of the utility functions.
-
-	cr, err := util.NewUserCredentialsWithMigration(secrets)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	defer cr.DeleteCredentials()
 	// Existence and conflict checks
 	if acquired := cs.VolumeLocks.TryAcquire(req.GetName()); !acquired {
 		log.ErrorLog(ctx, util.VolumeOperationAlreadyExistsFmt, req.GetName())
@@ -431,22 +504,24 @@ func (cs *ControllerServer) CreateVolume(
 	if err != nil {
 		return nil, err
 	}
-	if parentVol != nil {
-		defer parentVol.Destroy(ctx)
-	}
+	defer parentVol.Destroy(ctx)
+	defer rbdSnap.Destroy(ctx)
+
 	if rbdSnap != nil {
-		defer rbdSnap.Destroy(ctx)
+		err = util.ValidateRestoreClusterMatch(rbdVol.ClusterID, rbdSnap.ClusterID)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	}
+	if parentVol != nil {
+		err = util.ValidateRestoreClusterMatch(rbdVol.ClusterID, parentVol.ClusterID)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
 	err = updateTopologyConstraints(rbdVol, rbdSnap)
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
-	err = rbdVol.Connect(cr)
-	if err != nil {
-		log.ErrorLog(ctx, "failed to connect to volume %v: %v", rbdVol.RbdImageName, err)
-
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
@@ -462,7 +537,10 @@ func (cs *ControllerServer) CreateVolume(
 		return nil, err
 	}
 
-	err = flattenParentImage(ctx, parentVol, rbdSnap, cr)
+	// Pass the reader-only state so snapshot restores can preserve their parent
+	// chain for rbd diff changed-block tracking during incremental backups.
+	isReaderOnly := csicommon.AreAllCapabilitiesReaderOnly(req.GetVolumeCapabilities())
+	err = flattenParentImage(ctx, parentVol, rbdSnap, cr, isReaderOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -513,6 +591,7 @@ func flattenParentImage(
 	rbdVol *rbdVolume,
 	rbdSnap *rbdSnapshot,
 	cr *util.Credentials,
+	isReaderOnly bool,
 ) error {
 	// flatten the image's parent before the reservation to avoid
 	// stale entries in post creation if we return ABORT error and the
@@ -558,6 +637,17 @@ func flattenParentImage(
 				rbdSnap.Destroy(ctx)
 			}
 		}()
+		// Avoid flattening ROX snapshot restores so rbd diff can use the parent
+		// chain to track changed blocks for incremental backups.
+		if isReaderOnly {
+			log.DebugLog(ctx,
+				"rbd: skipping flatten for read-only snapshot restore %q to preserve the parent chain "+
+					"for incremental backup changed-block tracking",
+				rbdSnap.RbdSnapName,
+			)
+
+			return nil
+		}
 
 		// choosing 1, since restore from snapshot adds one depth.
 		const depthToAvoidFlatten = 1
@@ -568,7 +658,11 @@ func flattenParentImage(
 			softLimit = rbdSoftMaxCloneDepth - depthToAvoidFlatten
 		}
 
-		err = rbdSnap.flattenRbdImage(ctx, false, hardLimit, softLimit)
+		snapVol := rbdSnap.toVolume()
+		snapVol.conn = rbdSnap.conn.Copy()
+		defer snapVol.Destroy(ctx)
+
+		err = snapVol.flattenRbdImage(ctx, false, hardLimit, softLimit)
 		if err != nil {
 			return getGRPCErrorForCreateVolume(err)
 		}
@@ -593,6 +687,20 @@ func (cs *ControllerServer) repairExistingVolume(ctx context.Context, req *csi.C
 			return nil, err
 		}
 
+		// If the controller restarted after cloning the snapshot but before the
+		// normal restore path cleared the inherited NBD QoS image-meta (for
+		// example restoring a snapshot created before clones stopped inheriting
+		// QoS), that metadata is still on the image. A partial
+		// VolumeAttributesClass applied below only overwrites the supplied keys
+		// and would leave the inherited write/total limits and per-GiB metadata
+		// behind, so clear it here as createVolumeFromSnapshot does.
+		err = rbdVol.unsetAllMetadata(nbdQoSMetadataKeys())
+		if err != nil {
+			log.ErrorLog(ctx, "failed to unset QoS metadata on rbd image %q: %v", rbdVol, err)
+
+			return nil, err
+		}
+
 		// expand the image if the requested size is greater than the current size
 		err = rbdVol.expand()
 		if err != nil {
@@ -603,8 +711,21 @@ func (cs *ControllerServer) repairExistingVolume(ctx context.Context, req *csi.C
 
 	// rbdVol is a clone from parentVol
 	case vcs.GetVolume() != nil:
+		// If the controller restarted after cloning but before the normal clone
+		// path cleared the inherited NBD QoS image-meta (for example a clone of a
+		// parent created before clones stopped inheriting QoS), that metadata is
+		// still on the image. A partial VolumeAttributesClass applied below only
+		// overwrites the supplied keys and would leave the inherited write/total
+		// limits and per-GiB metadata behind, so clear it here as the clone path does.
+		err := rbdVol.unsetAllMetadata(nbdQoSMetadataKeys())
+		if err != nil {
+			log.ErrorLog(ctx, "failed to unset QoS metadata on rbd image %q: %v", rbdVol, err)
+
+			return nil, err
+		}
+
 		// expand the image if the requested size is greater than the current size
-		err := rbdVol.expand()
+		err = rbdVol.expand()
 		if err != nil {
 			log.ErrorLog(ctx, "failed to resize volume %s: %v", rbdVol, err)
 
@@ -626,6 +747,23 @@ func (cs *ControllerServer) repairExistingVolume(ctx context.Context, req *csi.C
 	err := rbdVol.setAllMetadata(metadata)
 	if err != nil {
 		return nil, err
+	}
+
+	// Apply QoS parameters from the VolumeAttributesClass when present. When no
+	// QoS parameters are supplied, any existing QoS on the image is left
+	// unchanged (QoS is never cleared based on the absence of keys).
+	// This handles both traditional NBD QoS and cgroup v2 QoS.
+	// Use the existing image size (refreshed by Exists) for capacity-based QoS,
+	// so replaying CreateVolume with the original request size does not shrink an
+	// already expanded volume's limits.
+	if mutableParameters := req.GetMutableParameters(); len(mutableParameters) > 0 {
+		rbdVol.RequestedVolSize = rbdVol.VolSize
+		err = rbdVol.modifyVolumeAttributes(ctx, mutableParameters)
+		if err != nil {
+			log.ErrorLog(ctx, "failed to apply QoS for rbd image: %s with error: %v", rbdVol, err)
+
+			return nil, err
+		}
 	}
 
 	return buildCreateVolumeResponse(ctx, req, rbdVol)
@@ -734,13 +872,6 @@ func (cs *ControllerServer) createVolumeFromSnapshot(
 	rbdVol *rbdVolume,
 	snapshotID string,
 ) error {
-	if acquired := cs.SnapshotLocks.TryAcquire(snapshotID); !acquired {
-		log.ErrorLog(ctx, util.SnapshotOperationAlreadyExistsFmt, snapshotID)
-
-		return status.Errorf(codes.Aborted, util.VolumeOperationAlreadyExistsFmt, snapshotID)
-	}
-	defer cs.SnapshotLocks.Release(snapshotID)
-
 	rbdSnap, err := genSnapFromSnapID(ctx, snapshotID, cr, secrets)
 	if err != nil {
 		if errors.Is(err, util.ErrPoolNotFound) {
@@ -781,6 +912,18 @@ func (cs *ControllerServer) createVolumeFromSnapshot(
 	err = rbdVol.unsetAllMetadata(k8s.GetSnapshotMetadataKeys())
 	if err != nil {
 		log.ErrorLog(ctx, "failed to unset snapshot metadata on rbd image %q: %v", rbdVol, err)
+
+		return err
+	}
+
+	// A volume restored from a snapshot whose backing image still carries the
+	// parent's NBD QoS image-meta (for example a snapshot created before clones
+	// stopped inheriting QoS) would inherit it through the clone. Clear it so the
+	// restored volume starts clean; its own VolumeAttributesClass is applied later
+	// by modifyVolumeAttributes.
+	err = rbdVol.unsetAllMetadata(nbdQoSMetadataKeys())
+	if err != nil {
+		log.ErrorLog(ctx, "failed to unset QoS metadata on rbd image %q: %v", rbdVol, err)
 
 		return err
 	}
@@ -841,7 +984,10 @@ func (cs *ControllerServer) createBackingImage(
 		}
 		defer cs.OperationLocks.ReleaseCloneLock(parentVol.VolID)
 
-		return rbdVol.createCloneFromImage(ctx, parentVol)
+		err = rbdVol.createCloneFromImage(ctx, parentVol)
+		if err != nil {
+			return err
+		}
 	default:
 		err = createImage(ctx, rbdVol, cr)
 		if err != nil {
@@ -865,17 +1011,20 @@ func (cs *ControllerServer) createBackingImage(
 		return status.Error(codes.Internal, err.Error())
 	}
 
-	// Apply Qos parameters to rbd image.
-	err = rbdVol.ApplyQOS(ctx)
-	if err != nil {
-		log.ErrorLog(ctx, "failed to apply QOS for rbd image: %s with error: %v", rbdVol, err)
-
-		return status.Error(codes.Internal, err.Error())
+	if len(mutableParameters) == 0 {
+		return nil
 	}
-	// Save Qos parameters from mutable parameters in Image metadata, we will use it while resize volume.
-	err = rbdVol.SaveQOS(ctx, mutableParameters)
+
+	// Apply QoS parameters from the VolumeAttributesClass when present. When no
+	// QoS parameters are supplied, any existing QoS on the image is left
+	// unchanged (QoS is never cleared based on the absence of keys).
+	// This handles both traditional NBD QoS and cgroup v2 QoS.
+	// Set RequestedVolSize for QoS capacity-based calculations.
+	rbdVol.RequestedVolSize = rbdVol.VolSize
+
+	err = rbdVol.modifyVolumeAttributes(ctx, mutableParameters)
 	if err != nil {
-		log.ErrorLog(ctx, "failed to save QOS for rbd image: %s with error: %v", rbdVol, err)
+		log.ErrorLog(ctx, "failed to apply QoS for rbd image: %s with error: %v", rbdVol, err)
 
 		return status.Error(codes.Internal, err.Error())
 	}
@@ -904,7 +1053,11 @@ func checkContentSource(
 		}
 		rbdSnap, err := genSnapFromSnapID(ctx, snapshotID, cr, req.GetSecrets())
 		if err != nil {
+			rbdSnap.Destroy(ctx)
 			log.ErrorLog(ctx, "failed to get backend snapshot for %s: %v", snapshotID, err)
+			if errors.Is(err, rbderrors.ErrInvalidVolID) {
+				return nil, nil, status.Error(codes.InvalidArgument, err.Error())
+			}
 			if !errors.Is(err, rbderrors.ErrSnapNotFound) {
 				return nil, nil, status.Error(codes.Internal, err.Error())
 			}
@@ -919,12 +1072,16 @@ func checkContentSource(
 			return nil, nil, status.Error(codes.NotFound, "volume cannot be empty")
 		}
 		volID := vol.GetVolumeId()
-		if volID == "" {
-			return nil, nil, status.Errorf(codes.NotFound, "volume ID cannot be empty")
+		if err := util.ValidateVolumeID(volID, true); err != nil {
+			return nil, nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		rbdvol, err := GenVolFromVolID(ctx, volID, cr, req.GetSecrets())
 		if err != nil {
+			rbdvol.Destroy(ctx)
 			log.ErrorLog(ctx, "failed to get backend image for %s: %v", volID, err)
+			if errors.Is(err, rbderrors.ErrInvalidVolID) {
+				return nil, nil, status.Error(codes.InvalidArgument, err.Error())
+			}
 			if !errors.Is(err, rbderrors.ErrImageNotFound) {
 				return nil, nil, status.Error(codes.Internal, err.Error())
 			}
@@ -965,9 +1122,22 @@ func (cs *ControllerServer) checkErrAndUndoReserve(
 		return &csi.DeleteVolumeResponse{}, nil
 	}
 
+	if errors.Is(err, rbderrors.ErrInvalidVolID) {
+		// likely a static provisioned volume with a volume handle that was
+		// never encoded by ceph-csi; retrying will never succeed, so return
+		// a terminal error instead of codes.Internal.
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	if errors.Is(err, rbderrors.ErrImageNotFound) {
-		notFoundErr := rbdVol.ensureImageCleanup(ctx)
-		if notFoundErr != nil {
+		// The image is already gone from the pool. Removing it from trash
+		// requires its ID, which is only recorded in the journal; without it
+		// there is nothing actionable left to do and retrying can never
+		// recover the ID, so treat the volume as deleted instead of failing
+		// the request forever.
+		if rbdVol.ImageID == "" {
+			log.WarningLog(ctx, "image %q not found and no image ID recorded, assuming it is already deleted", rbdVol)
+		} else if notFoundErr := rbdVol.removeImageFromTrash(ctx); notFoundErr != nil {
 			return nil, status.Errorf(codes.Internal, "failed to cleanup image %q: %v", rbdVol, notFoundErr)
 		}
 	} else {
@@ -978,6 +1148,11 @@ func (cs *ControllerServer) checkErrAndUndoReserve(
 	// If error is ErrImageNotFound then we failed to find the image, but found the imageOMap
 	// to lead us to the image, hence the imageOMap needs to be garbage collected, by calling
 	// unreserve for the same
+	if rbdVol.RequestName == "" {
+		// nothing was read from the journal, so there is no reservation to undo
+		return &csi.DeleteVolumeResponse{}, nil
+	}
+
 	if acquired := cs.VolumeLocks.TryAcquire(rbdVol.RequestName); !acquired {
 		log.ErrorLog(ctx, util.VolumeOperationAlreadyExistsFmt, rbdVol.RequestName)
 
@@ -1008,11 +1183,22 @@ func (cs *ControllerServer) DeleteVolume(
 
 	// For now the image get unconditionally deleted, but here retention policy can be checked
 	volumeID := req.GetVolumeId()
-	if volumeID == "" {
-		return nil, status.Error(codes.InvalidArgument, "empty volume ID in request")
+	if err := util.ValidateVolumeID(volumeID, true); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	cr, err := util.NewUserCredentialsWithMigration(req.GetSecrets())
+	deleteSecrets := req.GetSecrets()
+	var vi util.CSIIdentifier
+	if len(deleteSecrets) == 0 {
+		if decErr := vi.DecomposeCSIID(volumeID); decErr == nil {
+			deleteSecrets, err = util.ProvisionerSecretsForCluster(nil, vi.ClusterID, util.DriverKindRBD)
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+
+	cr, err := util.NewUserCredentialsWithMigration(deleteSecrets)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -1048,11 +1234,7 @@ func (cs *ControllerServer) DeleteVolume(
 	}
 
 	rbdVol, err := GenVolFromVolID(ctx, volumeID, cr, req.GetSecrets())
-	defer func() {
-		if rbdVol != nil {
-			rbdVol.Destroy(ctx)
-		}
-	}()
+	defer rbdVol.Destroy(ctx)
 	if err != nil {
 		return cs.checkErrAndUndoReserve(ctx, err, volumeID, rbdVol, cr)
 	}
@@ -1138,15 +1320,6 @@ func cleanupRBDImage(ctx context.Context,
 		return nil, status.Errorf(codes.Aborted, "rbd %s is still being used", rbdVol.RbdImageName)
 	}
 
-	// delete the temporary rbd image created as part of volume clone during
-	// create volume
-	err = rbdVol.DeleteTempImage(ctx)
-	if err != nil {
-		log.ErrorLog(ctx, "failed to delete temporary rbd image: %v", err)
-
-		return nil, status.Error(codes.Internal, err.Error())
-	}
-
 	// Deleting rbd image
 	log.DebugLog(ctx, "deleting image %s", rbdVol.RbdImageName)
 	if err = rbdVol.Delete(ctx); err != nil {
@@ -1172,8 +1345,8 @@ func (cs *ControllerServer) ValidateVolumeCapabilities(
 	ctx context.Context,
 	req *csi.ValidateVolumeCapabilitiesRequest,
 ) (*csi.ValidateVolumeCapabilitiesResponse, error) {
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "empty volume ID in request")
+	if err := util.ValidateVolumeID(req.GetVolumeId(), util.IsPreProvisionedVol(req.GetVolumeContext())); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	if len(req.GetVolumeCapabilities()) == 0 {
@@ -1212,11 +1385,7 @@ func (cs *ControllerServer) CreateSnapshot(
 
 	// Fetch source volume information
 	rbdVol, err := GenVolFromVolID(ctx, req.GetSourceVolumeId(), cr, req.GetSecrets())
-	defer func() {
-		if rbdVol != nil {
-			rbdVol.Destroy(ctx)
-		}
-	}()
+	defer rbdVol.Destroy(ctx)
 	if err != nil {
 		switch {
 		case errors.Is(err, rbderrors.ErrImageNotFound):
@@ -1224,6 +1393,8 @@ func (cs *ControllerServer) CreateSnapshot(
 		case errors.Is(err, util.ErrPoolNotFound):
 			log.ErrorLog(ctx, "failed to get backend volume for %s: %v", req.GetSourceVolumeId(), err)
 			err = status.Error(codes.NotFound, err.Error())
+		case errors.Is(err, rbderrors.ErrInvalidVolID):
+			err = status.Error(codes.InvalidArgument, err.Error())
 		default:
 			err = status.Error(codes.Internal, err.Error())
 		}
@@ -1314,6 +1485,14 @@ func (cs *ControllerServer) CreateSnapshot(
 	}()
 
 	err = rbdVol.unsetAllMetadata(k8s.GetVolumeMetadataKeys())
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	// The snapshot backing image is cloned from the parent and inherits its NBD
+	// QoS image-meta. Clear it so volumes restored from this snapshot do not
+	// inherit the parent's QoS; the restored volume's own VolumeAttributesClass
+	// is applied later by modifyVolumeAttributes.
+	err = rbdVol.removeQOS(ctx)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -1549,6 +1728,15 @@ func (cs *ControllerServer) DeleteSnapshot(
 
 	rbdSnap, err := genSnapFromSnapID(ctx, snapshotID, cr, req.GetSecrets())
 	if err != nil {
+		rbdSnap.Destroy(ctx)
+
+		if errors.Is(err, rbderrors.ErrInvalidVolID) {
+			// likely a static provisioned snapshot with a snapshot handle
+			// that was never encoded by ceph-csi; retrying will never
+			// succeed, so return a terminal error instead of codes.Internal.
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+
 		// if error is ErrPoolNotFound, the pool is already deleted we don't
 		// need to worry about deleting snapshot or omap data, return success
 		if errors.Is(err, util.ErrPoolNotFound) {
@@ -1616,9 +1804,9 @@ func cleanUpImageAndSnapReservation(ctx context.Context, rbdSnap *rbdSnapshot, c
 	defer rbdVol.Destroy(ctx)
 
 	// cleanup the image from trash if the error is image not found.
-	err = rbdVol.ensureImageCleanup(ctx)
+	err = rbdVol.removeImageFromTrash(ctx)
 	if err != nil {
-		log.ErrorLog(ctx, "failed to delete rbd image: %q with error: %v", rbdVol.Pool, rbdVol.VolName, err)
+		log.ErrorLog(ctx, "failed to delete rbd image %q: %v", rbdVol, err)
 
 		return status.Error(codes.Internal, err.Error())
 	}
@@ -1646,8 +1834,8 @@ func (cs *ControllerServer) ControllerExpandVolume(
 	}
 
 	volID := req.GetVolumeId()
-	if volID == "" {
-		return nil, status.Error(codes.InvalidArgument, "volume ID cannot be empty")
+	if err := util.ValidateVolumeID(volID, true); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	capRange := req.GetCapacityRange()
@@ -1663,12 +1851,22 @@ func (cs *ControllerServer) ControllerExpandVolume(
 	}
 	defer cs.VolumeLocks.Release(volID)
 
-	cr, err := util.NewUserCredentialsWithMigration(req.GetSecrets())
+	expandSecrets := req.GetSecrets()
+	if len(expandSecrets) == 0 {
+		var vi util.CSIIdentifier
+		if decErr := vi.DecomposeCSIID(volID); decErr == nil {
+			expandSecrets, err = util.ProvisionerSecretsForCluster(nil, vi.ClusterID, util.DriverKindRBD)
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+		}
+	}
+	cr, err := util.NewUserCredentialsWithMigration(expandSecrets)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	defer cr.DeleteCredentials()
-	rbdVol, err := genVolFromVolIDWithMigration(ctx, volID, cr, req.GetSecrets())
+	rbdVol, err := genVolFromVolIDWithMigration(ctx, volID, cr, expandSecrets)
 	if err != nil {
 		switch {
 		case errors.Is(err, rbderrors.ErrImageNotFound):
@@ -1766,21 +1964,12 @@ func (cs *ControllerServer) getServiceAccountRestriction(
 	req *csi.ControllerPublishVolumeRequest,
 ) (string, error) {
 	volumeID := req.GetVolumeId()
-	secrets := req.GetSecrets()
-
-	if secrets == nil {
-		secretName, secretNamespace, err := util.GetControllerPublishSecretRef(volumeID, util.RBDType)
-		if err != nil {
-			log.WarningLog(ctx, "controller publish secret not found: %v", err)
-
-			return "", nil
-		}
-
-		secrets, err = k8s.GetSecret(secretName, secretNamespace)
-		if err != nil {
-			return "", status.Errorf(codes.Internal,
-				"failed to get controller publish secret from k8s: %v", err)
-		}
+	secrets, skip, err := util.GetControllerPublishSecrets(ctx, req.GetSecrets(), volumeID, util.RBDType)
+	if skip {
+		return "", nil
+	}
+	if err != nil {
+		return "", status.Error(codes.Internal, err.Error())
 	}
 
 	cr, err := util.NewUserCredentials(secrets)
@@ -1792,8 +1981,10 @@ func (cs *ControllerServer) getServiceAccountRestriction(
 
 	rv, err := GenVolFromVolID(ctx, volumeID, cr, secrets)
 	if err != nil {
-		if rv != nil {
-			rv.Destroy(ctx)
+		rv.Destroy(ctx)
+
+		if errors.Is(err, rbderrors.ErrInvalidVolID) {
+			return "", status.Errorf(codes.InvalidArgument, "volume ID %s does not support publish: %v", volumeID, err)
 		}
 
 		return "", status.Errorf(codes.Internal,
@@ -1828,8 +2019,8 @@ func (cs *ControllerServer) ControllerUnpublishVolume(
 	if !k8s.RunsOnKubernetes() {
 		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
-	if req.GetVolumeId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "Volume ID cannot be empty")
+	if err := util.ValidateVolumeID(req.GetVolumeId(), true); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	volumeId := req.GetVolumeId()
@@ -1838,21 +2029,12 @@ func (cs *ControllerServer) ControllerUnpublishVolume(
 	}
 	defer cs.VolumeLocks.Release(volumeId)
 
-	secrets := req.GetSecrets()
-	if secrets == nil {
-		secretName, secretNamespace, err := util.GetControllerPublishSecretRef(volumeId, util.RBDType)
-		if err != nil {
-			log.WarningLog(ctx, "controller publish secret not found: %v", err)
-
-			// If the secret is not found, return success to not break for older PVs
-			// without controller-publish secrets.
-			return &csi.ControllerUnpublishVolumeResponse{}, nil
-		}
-
-		secrets, err = k8s.GetSecret(secretName, secretNamespace)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get controller publish secret from k8s: %w", err)
-		}
+	secrets, skip, err := util.GetControllerPublishSecrets(ctx, req.GetSecrets(), volumeId, util.RBDType)
+	if skip {
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
+	}
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	credentials, err := util.NewAdminCredentials(secrets)
@@ -1863,6 +2045,20 @@ func (cs *ControllerServer) ControllerUnpublishVolume(
 
 	rv, err := GenVolFromVolID(ctx, volumeId, credentials, secrets)
 	if err != nil {
+		rv.Destroy(ctx)
+
+		if errors.Is(err, rbderrors.ErrInvalidVolID) {
+			return nil, status.Errorf(codes.InvalidArgument, "volume ID %s does not support unpublish: %v",
+				volumeId, err)
+		}
+		if errors.Is(err, rbderrors.ErrImageNotFound) ||
+			errors.Is(err, util.ErrKeyNotFound) ||
+			errors.Is(err, util.ErrPoolNotFound) {
+			log.WarningLog(ctx, "volume %s no longer exists, skipping unpublish: %v", volumeId, err)
+
+			return &csi.ControllerUnpublishVolumeResponse{}, nil
+		}
+
 		return nil, status.Errorf(codes.Internal, "failed to generate volume from volume ID %s: %v",
 			volumeId, err)
 	}
@@ -2073,23 +2269,24 @@ func (cs *ControllerServer) ControllerModifyVolume(
 	}
 	defer cs.OperationLocks.ReleaseModifyLock(volID)
 
-	// QoS parameters only work with rbd-nbd mounter
-	usesNBD, err := rbdVol.UsesNBDMounter(ctx)
+	// Resolve the mounter from image metadata since generateVolumeFromVolumeID
+	// does not populate it. This must happen before QoS parameter validation
+	// so the correct mounter-specific rules are applied.
+	_, err = rbdVol.UsesNBDMounter(ctx)
 	switch {
 	case errors.Is(err, rbderrors.ErrMounterUnknown):
-		// Volume created before mounter tracking - proceed with warning
 		log.WarningLog(ctx, "volume %s has unknown mounter type (created before mounter tracking), "+
-			"proceeding with modification but QoS may not work if volume does not use rbd-nbd", volID)
+			"proceeding with modification but QoS will work only if volume uses krbd", volID)
 	case err != nil:
 		log.ErrorLog(ctx, "failed to check mounter type for volume %s: %v", volID, err)
 
 		return nil, status.Errorf(codes.Internal, "failed to determine volume mounter type: %v", err)
-	case !usesNBD:
-		log.ErrorLog(ctx, "volume %s uses mounter %q, QoS modification requires %q",
-			volID, rbdVol.Mounter, rbdNbdMounter)
+	}
 
-		return nil, status.Errorf(codes.InvalidArgument,
-			"volume modification requires rbd-nbd mounter, volume uses %q", rbdVol.Mounter)
+	if len(mutableParameters) > 0 {
+		if err = validateQoSParameters(mutableParameters, rbdVol.Mounter); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
 	// set RequestedVolSize, because calcQosBasedOnCapacity use it.
@@ -2098,6 +2295,10 @@ func (cs *ControllerServer) ControllerModifyVolume(
 	err = rbdVol.modifyVolumeAttributes(ctx, mutableParameters)
 	if err != nil {
 		log.ErrorLog(ctx, "failed to modify volume: %s with error: %v", rbdVol, err)
+
+		if errors.Is(err, rbderrors.ErrInvalidArgument) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 
 		return nil, status.Error(codes.Internal, err.Error())
 	}
